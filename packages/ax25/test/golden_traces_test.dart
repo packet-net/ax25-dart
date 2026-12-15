@@ -106,6 +106,48 @@ void main() {
     expect(traceFiles, isNotEmpty);
   });
 
+  test('trace steps require pf and the applicable nr/ns fields', () {
+    final events = _eventsByCanonical();
+    expect(
+      () => _buildInjectedEvent(events['RR_received']!, <Object?, Object?>{
+        'event': 'RR_received',
+        'command': false,
+        'pf': false,
+      }),
+      throwsA(isA<StateError>()),
+    );
+    expect(
+      () => _buildInjectedEvent(events['RR_received']!, <Object?, Object?>{
+        'event': 'RR_received',
+        'command': false,
+        'nr': 1,
+      }),
+      throwsA(isA<StateError>()),
+    );
+    expect(
+      () => _buildInjectedEvent(events['I_received']!, <Object?, Object?>{
+        'event': 'I_received',
+        'pf': false,
+        'nr': 0,
+      }),
+      throwsA(isA<StateError>()),
+    );
+    expect(
+      () => _buildInjectedEvent(events['I_received']!, <Object?, Object?>{
+        'event': 'I_received',
+        'pf': false,
+        'ns': 0,
+      }),
+      throwsA(isA<StateError>()),
+    );
+    expect(
+      () => _buildInjectedEvent(events['UA_received']!, <Object?, Object?>{
+        'event': 'UA_received',
+      }),
+      throwsA(isA<StateError>()),
+    );
+  });
+
   for (final file in traceFiles) {
     final name = file.uri.pathSegments.last.replaceAll('.trace.yaml', '');
     test('golden trace $name', () {
@@ -179,7 +221,7 @@ void _replayTrace(Map<Object?, Object?> trace, Map<String, Ax25Event> events,
       case 'modulo':
         ctx.isExtended = value == 128;
       case 'version_2_2':
-        if (value == true) ctx.isExtended = true;
+        ctx.version22 = value as bool;
       case 'srej_enabled':
         ctx.srejEnabled = value as bool;
         if (value) {
@@ -299,7 +341,7 @@ void _replayTrace(Map<Object?, Object?> trace, Map<String, Ax25Event> events,
           'vr' => ctx.vr,
           'rc' => ctx.rc,
           'modulo' => ctx.isExtended ? 128 : 8,
-          'version_2_2' => ctx.isExtended,
+          'version_2_2' => ctx.version22,
           'k' => ctx.k,
           'n1' => ctx.n1,
           'n2' => ctx.n2,
@@ -333,13 +375,52 @@ void _replayTrace(Map<Object?, Object?> trace, Map<String, Ax25Event> events,
   }
 }
 
+bool _requireBool(Map<Object?, Object?> inject, String key, String eventName) {
+  final value = inject[key];
+  if (value is! bool) {
+    throw StateError('trace step $eventName is missing boolean `$key`');
+  }
+  return value;
+}
+
+int _requireInt(Map<Object?, Object?> inject, String key, String eventName) {
+  final value = inject[key];
+  if (value is! int) {
+    throw StateError('trace step $eventName is missing integer `$key`');
+  }
+  return value;
+}
+
 SdlEvent _buildInjectedEvent(Ax25Event eventName, Map<Object?, Object?> inject) {
   final dataString = inject['data'] as String?;
   final data = dataString == null ? null : Uint8List.fromList(dataString.codeUnits);
-  final pf = inject['pf'] as bool? ?? false;
-  final nr = inject['nr'] as int? ?? 0;
-  final ns = inject['ns'] as int? ?? 0;
   final command = inject['command'] as bool?;
+  final eventText = eventName.canonical;
+  bool? pf;
+  int? nr;
+  int? ns;
+  switch (eventName) {
+    case Ax25Event.iReceived:
+      pf = _requireBool(inject, 'pf', eventText);
+      nr = _requireInt(inject, 'nr', eventText);
+      ns = _requireInt(inject, 'ns', eventText);
+    case Ax25Event.rrReceived:
+    case Ax25Event.rnrReceived:
+    case Ax25Event.rejReceived:
+    case Ax25Event.srejReceived:
+      pf = _requireBool(inject, 'pf', eventText);
+      nr = _requireInt(inject, 'nr', eventText);
+    case Ax25Event.uiReceived:
+    case Ax25Event.sabmReceived:
+    case Ax25Event.sabmeReceived:
+    case Ax25Event.discReceived:
+    case Ax25Event.uaReceived:
+    case Ax25Event.dmReceived:
+    case Ax25Event.frmrReceived:
+      pf = _requireBool(inject, 'pf', eventText);
+    default:
+      break;
+  }
 
   switch (eventName) {
     case Ax25Event.dlDataRequest:
@@ -354,11 +435,11 @@ SdlEvent _buildInjectedEvent(Ax25Event eventName, Map<Object?, Object?> inject) 
         Ax25Frame.i(
           destination: Callsign('LOCAL'),
           source: Callsign('REMOTE'),
-          nr: nr,
-          ns: ns,
+          nr: nr!,
+          ns: ns!,
           info: data ?? const <int>[],
           pid: Ax25Pid.noLayer3,
-          pollFinal: pf,
+          pollFinal: pf!,
         ),
       );
     case Ax25Event.rrReceived:
@@ -367,9 +448,9 @@ SdlEvent _buildInjectedEvent(Ax25Event eventName, Map<Object?, Object?> inject) 
         Ax25Frame.rr(
           destination: Callsign('LOCAL'),
           source: Callsign('REMOTE'),
-          nr: nr,
+          nr: nr!,
           isCommand: command ?? true,
-          pollFinal: pf,
+          pollFinal: pf!,
         ),
       );
     case Ax25Event.rnrReceived:
@@ -378,9 +459,9 @@ SdlEvent _buildInjectedEvent(Ax25Event eventName, Map<Object?, Object?> inject) 
         Ax25Frame.rnr(
           destination: Callsign('LOCAL'),
           source: Callsign('REMOTE'),
-          nr: nr,
+          nr: nr!,
           isCommand: command ?? true,
-          pollFinal: pf,
+          pollFinal: pf!,
         ),
       );
     case Ax25Event.rejReceived:
@@ -389,9 +470,9 @@ SdlEvent _buildInjectedEvent(Ax25Event eventName, Map<Object?, Object?> inject) 
         Ax25Frame.rej(
           destination: Callsign('LOCAL'),
           source: Callsign('REMOTE'),
-          nr: nr,
+          nr: nr!,
           isCommand: command ?? true,
-          pollFinal: pf,
+          pollFinal: pf!,
         ),
       );
     case Ax25Event.srejReceived:
@@ -400,9 +481,9 @@ SdlEvent _buildInjectedEvent(Ax25Event eventName, Map<Object?, Object?> inject) 
         Ax25Frame.srej(
           destination: Callsign('LOCAL'),
           source: Callsign('REMOTE'),
-          nr: nr,
+          nr: nr!,
           isCommand: command ?? true,
-          pollFinal: pf,
+          pollFinal: pf!,
         ),
       );
     case Ax25Event.uiReceived:
@@ -414,7 +495,7 @@ SdlEvent _buildInjectedEvent(Ax25Event eventName, Map<Object?, Object?> inject) 
           info: data ?? const <int>[],
           pid: Ax25Pid.noLayer3,
           isCommand: command ?? true,
-          pollFinal: pf,
+          pollFinal: pf!,
         ),
       );
     case Ax25Event.sabmReceived:
@@ -423,7 +504,7 @@ SdlEvent _buildInjectedEvent(Ax25Event eventName, Map<Object?, Object?> inject) 
         Ax25Frame.sabm(
           destination: Callsign('LOCAL'),
           source: Callsign('REMOTE'),
-          pollFinal: pf,
+          pollFinal: pf!,
         ),
       );
     case Ax25Event.sabmeReceived:
@@ -432,7 +513,7 @@ SdlEvent _buildInjectedEvent(Ax25Event eventName, Map<Object?, Object?> inject) 
         Ax25Frame.sabme(
           destination: Callsign('LOCAL'),
           source: Callsign('REMOTE'),
-          pollFinal: pf,
+          pollFinal: pf!,
         ),
       );
     case Ax25Event.discReceived:
@@ -441,7 +522,7 @@ SdlEvent _buildInjectedEvent(Ax25Event eventName, Map<Object?, Object?> inject) 
         Ax25Frame.disc(
           destination: Callsign('LOCAL'),
           source: Callsign('REMOTE'),
-          pollFinal: pf,
+          pollFinal: pf!,
         ),
       );
     case Ax25Event.uaReceived:
@@ -450,7 +531,7 @@ SdlEvent _buildInjectedEvent(Ax25Event eventName, Map<Object?, Object?> inject) 
         Ax25Frame.ua(
           destination: Callsign('LOCAL'),
           source: Callsign('REMOTE'),
-          pollFinal: pf,
+          pollFinal: pf!,
         ),
       );
     case Ax25Event.dmReceived:
@@ -459,7 +540,7 @@ SdlEvent _buildInjectedEvent(Ax25Event eventName, Map<Object?, Object?> inject) 
         Ax25Frame.dm(
           destination: Callsign('LOCAL'),
           source: Callsign('REMOTE'),
-          pollFinal: pf,
+          pollFinal: pf!,
         ),
       );
     case Ax25Event.frmrReceived:
@@ -469,7 +550,7 @@ SdlEvent _buildInjectedEvent(Ax25Event eventName, Map<Object?, Object?> inject) 
           destination: Callsign('LOCAL'),
           source: Callsign('REMOTE'),
           info: const <int>[0x00, 0x00, 0x00],
-          pollFinal: pf,
+          pollFinal: pf!,
         ),
       );
     default:

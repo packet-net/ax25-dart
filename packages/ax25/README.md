@@ -29,9 +29,11 @@ expedited-response predicate.
 - `Ax25Frame.nextHop`: the destination, or the first digipeater whose H bit is
   clear. `Ax25Frame.reversePath` and `Ax25Frame.reverseDigipeaters`: the
   digipeater path for a reply, reversed with the H bits cleared.
-  `Ax25Frame.isExpeditedResponse`: a response frame of type RR, RNR, REJ, SREJ,
-  UA or DM. `Ax25Frame.isPreviousVersion`: the pre-v2.0 C-bit patterns 00 or
-  11 (section 6.1.2).
+  `Ax25Frame.isExpedited`: type RR, RNR, REJ, SREJ, UA or DM regardless of
+  the command/response bit, matching pdn-soundmodem's `Ax25Header.IsExpedited`.
+  `Ax25Frame.isExpeditedResponse`: the subset that is also a response frame
+  (response C bits). `Ax25Frame.isPreviousVersion`: the pre-v2.0 C-bit
+  patterns 00 or 11 (section 6.1.2).
 - `Ax25Pid`: the section 3.4 PID constants and `name`.
 - `encodeXid` and `decodeXid`: XID parameter fields per section 4.3.3.7, with
   `XidParameters`, `ClassesOfProcedures`, `HdlcOptionalFunctions`, `RejectMode`,
@@ -56,11 +58,23 @@ exhaustively over them.
   construction, subscribes to its single event stream and creates lower-level
   `Ax25Link` objects with `addLink`. It maps each frame's next hop and source
   to `LinkAddress.fromAscii(callsign)` and sends with protocol 0 (whole AX.25
-  frame), a unique tag and `SendPriority.expedited` when
-  `frame.isExpeditedResponse` is true, otherwise `SendPriority.ordinary`.
+  frame), a unique tag and `SendPriority.expedited` when the frame type is
+  RR, RNR, REJ, SREJ, UA or DM (`Ax25Frame.isExpedited`, regardless of the
+  command bit), otherwise `SendPriority.ordinary`. Frames are handed to the
+  modem freely, with no per-link one-frame pacing. As pdn-soundmodem's
+  `OfdmFmFramePort` does, an expedited frame is sent as ordinary while any
+  ordinary frame to the same station is still outstanding, and an ordinary
+  count is released on `Transmitted`, `Dropped` or refusal. The outstanding
+  entry is registered before `modem.send`, so a synchronous `DroppedEvent` is
+  not lost.
 - `Ax25Link` is the per-link object for the session/listener layer to wrap.
-  It exposes `connect`, `disconnect`, `sendData`, `sendUnitData`, `flowOff`,
-  `flowOn`, `state`, `context`, `signals`, `mdlSignals` and `postEvent`.
+  It exposes `connect({bool? extended, List<Callsign>? digipeaters})`,
+  `disconnect`, `sendData`, `sendUnitData` (both with an optional per-call
+  `digipeaters` override), `flowOff`, `flowOn`, `state`, `context`, `signals`,
+  `mdlSignals` and `postEvent`. The digipeater path given at connect (or set
+  on the context) is carried by outbound SABM/SABME and I/UI frames; replies
+  to a digipeated frame use the reversed inbound path, as packet.net's
+  `ActionDispatcher.ReversedTriggerPath` and `FrameSpecExtensions` do.
 - Inbound frames route by decoded AX.25 destination/source callsigns. XID
   commands and responses go to the management data link, which drives the
   XID parameter negotiation tables and applies the agreed parameters. FRMR
@@ -89,25 +103,38 @@ exhaustively over them.
   `modulus - 1`, and
   `T1 = replyWaitUpper + fullBurst + 1.5 * fullBurst`, where
   `fullBurst = max(2.5 s, ((256 + 17 + 2) * 8 / backRate) + 0.5 s)`.
-  On `Transmitted` the timer is recomputed from that burst's own
+  An adaptive link starts with that first-contact tuning in its constructor,
+  before any `LinkStateEvent` and with an empty modem snapshot. On
+  `Transmitted` the timer is recomputed from that burst's own
   `replyWaitUpper` and the back rate; a later link state cannot shorten a
-  per-burst timer. The link is retuned after the connect transition from the
-  newest link state.
-- A plain modem (the KISS shim or any fixed LinkState with no adaptive
-  capability) keeps the configured `t1` and `k`. The C# daemon's
-  `KissTcpServer` has no LinkTuner path; the KISS host owns T1 and K, so the
-  Dart shim behaves like a conventional stack with the configured values.
-- T1 is held while `ChannelBusyEvent` says the channel is busy (when the
-  `channelBusy` capability is true) and through `ReceivingEvent` to
-  `BurstFinishedEvent` (when `receivingBracket` is true). T2 is not held: it
-  is the backstop for the delayed acknowledgement. When `BurstFinishedEvent`
-  arrives, any running T2 is cancelled and `LM_SEIZE_confirm` is posted so
-  the acknowledgement goes at once; this matches packet.net's
-  `OnAdvisorBurstFinished`.
-- One un-Transmitted frame is allowed in the modem per link at a time; the
-  next queued I frame is handed over when `Transmitted` or `Dropped` arrives.
-  This keeps an expedited response from overtaking an earlier I frame that
-  still carries an older N(R).
+  per-burst timer. The link is retuned once the connect dispatch has finished
+  and the state is `Connected`, after the table's connect-time writes, from
+  the newest link state (first contact when none has arrived).
+- A plain modem (the KISS shim or any fixed configured link with no adaptive
+  capability) behaves like a conventional stack: the configured `t1` is the
+  initial SRT/T1V seed (`SRT = t1/2`, `T1V = 2*SRT`) and the tables' SRT
+  smoothing and retry backoff run normally. `LinkTuner` does not apply to it;
+  a later fixed `LinkStateEvent` does not reset the tuned values.
+- T1, T3 and TM201 are held while the channel is busy (`ChannelBusyEvent`,
+  when the `channelBusy` capability is true) or while any receive bracket is
+  open (`ReceivingEvent` to `BurstFinishedEvent`, when `receivingBracket` is
+  true), on every link and for brackets from any station, as packet.net's
+  `Ax25Listener.LinkHolds` does. A busy hold episode is capped at `4 * T1V`
+  from its first hold; past that the timers run until nothing wants holding,
+  so a busy level that never clears still reaches N2. Each bracket has a
+  deadline of the burst's stated end plus 15 s (`DecodeLimit` from pdn-soundmodem's
+  `OfdmFmAx25Transport`); the latest deadline bounds all open brackets, which
+  are dropped with their holds when it passes, and a late `BurstFinishedEvent`
+  for a dropped bracket is ignored. T2 is never held or paused by a busy hold,
+  a bracket or `suspendAll`, and still fires while the channel is busy. When
+  `BurstFinishedEvent` arrives, any running T2 is cancelled and
+  `LM_SEIZE_confirm` is posted for every link so the acknowledgement goes at
+  once; this matches packet.net's `OnAdvisorBurstFinished`.
+- The I-frame queue is a FIFO for new data. Old retransmissions re-enter at
+  the head in their own order (after any old entries already queued and ahead
+  of fresh data), and a fresh frame pushed back after popping (peer busy or
+  window full) returns at the head of the fresh entries, per the golden-trace
+  queue policy.
 
 ### Table quirks and known faults
 
@@ -121,6 +148,13 @@ decrement (issue 47) is already corrected in the current Dart tables.
 
 The segmenter/reassembler is not implemented in this package yet; the
 `segmentFirstCarriesL3Pid` quirk field is the hook for it.
+
+The runtime keeps the version 2.2 flag (`context.version22`, the `version_2_2`
+guard) separate from the modulo-128 flag (`context.isExtended`, `mod128`/`mod8`
+and sequence arithmetic). The Set Version 2.0 / 2.2 boxes set both together;
+modulo assignments change the modulus only. This matches the ax25sdl
+reference interpreter and lets the mod-8 SREJ golden traces run at modulo 8
+with SREJ enabled; normal link operation keeps the two flags in step.
 
 ## Errors
 
@@ -160,4 +194,7 @@ dart test
 
 The link tests run on `FakeClock` with paired `FakeModem`s and replay the
 `ax25sdl` golden traces copied from the `dart-backend` branch under
-`test/traces`.
+`test/traces`. The package pins `ax25sdl` to main commit
+`8453fcad5f174ea2e53b71e788c70b87a216181a`. Golden-trace steps must provide
+`pf` and the applicable `nr`/`ns` fields; omitting one is an error, not a
+default. The trace runtime seeds `modulo` and `version_2_2` independently.

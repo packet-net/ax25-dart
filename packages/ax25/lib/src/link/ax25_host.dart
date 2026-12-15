@@ -70,6 +70,11 @@ final class Ax25Host {
     _subscription = modem.events.listen(_onModemEvent);
   }
 
+  /// OfdmFmAx25Transport.DecodeLimit: how long after a burst's stated end the
+  /// stack gives the burst to decode and deliver its frames before dropping
+  /// the receive bracket.
+  static const Duration decodeLimit = Duration(seconds: 15);
+
   final Modem modem;
   final Clock clock;
   final Callsign identity;
@@ -78,9 +83,22 @@ final class Ax25Host {
   final Map<String, Ax25Link> _links = <String, Ax25Link>{};
   final List<Ax25Link> _activeLinks = <Ax25Link>[];
   final Map<int, _OutstandingSend> _outstanding = <int, _OutstandingSend>{};
+  final Map<int, LinkAddress> _ordinaryTo = <int, LinkAddress>{};
+  final Map<LinkAddress, int> _ordinaryAhead = <LinkAddress, int>{};
   int _nextTag = 1;
   bool _channelBusy = false;
   bool _disposed = false;
+
+  // Receive brackets and their DecodeLimit bound, ported from
+  // OfdmFmAx25Transport's bracket tracking.
+  final List<_OpenBracket> _openBrackets = <_OpenBracket>[];
+  int _brackets = 0;
+  int _nextBracketSeq = 0;
+  int _droppedBracketThrough = -1;
+  Duration? _bracketDeadline;
+  ClockTimer? _bracketBoundTimer;
+
+  bool get _busy => _channelBusy || _brackets > 0;
 
   /// Adds a per-link object for [remote]. If [local] is omitted the host's
   /// identity callsign is used.
@@ -98,6 +116,7 @@ final class Ax25Host {
         link._onLinkState(state);
       }
     }
+    link._applyBusy(_busy);
     return link;
   }
 
@@ -110,6 +129,22 @@ final class Ax25Host {
 
   bool _isOutstanding(int tag) => _outstanding.containsKey(tag);
 
+  void _releaseOrdinary(int tag) {
+    final to = _ordinaryTo.remove(tag);
+    if (to == null) return;
+    final count = _ordinaryAhead[to] ?? 0;
+    if (count <= 1) {
+      _ordinaryAhead.remove(to);
+    } else {
+      _ordinaryAhead[to] = count - 1;
+    }
+  }
+
+  void _forgetTag(int tag) {
+    _outstanding.remove(tag);
+    _releaseOrdinary(tag);
+  }
+
   void _sendFrameForLink(Ax25Link link, Ax25Frame frame) {
     if (_disposed) return;
     final tag = _nextTag++;
@@ -117,6 +152,20 @@ final class Ax25Host {
     link._onFrameSent(tag);
     final to = LinkAddress.fromAscii(frame.nextHop.toString());
     final from = LinkAddress.fromAscii(frame.source.callsign.toString());
+    var priority = frame.isExpedited ? SendPriority.expedited : SendPriority.ordinary;
+    // pdn-soundmodem OfdmFmFramePort.cs:152-164 at fa5e5ac: an
+    // acknowledgement goes first only when nothing ordinary is ahead of it
+    // for the same station.
+    if (priority == SendPriority.expedited && (_ordinaryAhead[to] ?? 0) > 0) {
+      priority = SendPriority.ordinary;
+    }
+    // Registered before modem.send, as OfdmFmFramePort does, so a synchronous
+    // DroppedEvent for this tag is not lost.
+    _outstanding[tag] = _OutstandingSend(link, frame);
+    if (priority == SendPriority.ordinary) {
+      _ordinaryTo[tag] = to;
+      _ordinaryAhead[to] = (_ordinaryAhead[to] ?? 0) + 1;
+    }
     final SendAnswer answer;
     try {
       answer = modem.send(
@@ -125,16 +174,14 @@ final class Ax25Host {
         from: from,
         protocol: 0,
         tag: tag,
-        priority: frame.isExpeditedResponse ? SendPriority.expedited : SendPriority.ordinary,
+        priority: priority,
       );
     } catch (_) {
-      // A closed modem cannot take the frame. Treat it as dropped; T1 or
-      // TM201 drives any retry.
+      _forgetTag(tag);
       return;
     }
-    if (answer is SendAccepted) {
-      _outstanding[tag] = _OutstandingSend(link, frame);
-      link._inFlightTag = tag;
+    if (answer is! SendAccepted) {
+      _forgetTag(tag);
     }
   }
 
@@ -143,6 +190,7 @@ final class Ax25Host {
     switch (event) {
       case TransmittedEvent():
         final outstanding = _outstanding.remove(event.tag);
+        _releaseOrdinary(event.tag);
         if (outstanding == null) return;
         outstanding.link._onTransmitted(event.tag, event);
         final remoteKey = outstanding.link._remoteAddressKey;
@@ -153,6 +201,7 @@ final class Ax25Host {
         }
       case DroppedEvent():
         final outstanding = _outstanding.remove(event.tag);
+        _releaseOrdinary(event.tag);
         if (outstanding == null) return;
         outstanding.link._onDropped(event.tag, event.reason);
       case ReceivedEvent():
@@ -167,25 +216,18 @@ final class Ax25Host {
         }
       case ReceivingEvent():
         if (!modem.capabilities.receivingBracket) return;
-        _forEachMatchingFrom(event.from, (link) => link._onBracketStart());
+        _openBracket(event);
       case BurstFinishedEvent():
         if (!modem.capabilities.receivingBracket) return;
-        _forEachMatchingFrom(event.from, (link) => link._onBracketEnd());
+        _closeBracket(event.from);
         for (final link in List<Ax25Link>.of(_activeLinks)) {
           link._flushAckOnBurstFinished();
         }
       case ChannelBusyEvent():
         if (!modem.capabilities.channelBusy) return;
-        if (event.busy && !_channelBusy) {
-          _channelBusy = true;
-          for (final link in List<Ax25Link>.of(_activeLinks)) {
-            link.suspendAll();
-          }
-        } else if (!event.busy && _channelBusy) {
-          _channelBusy = false;
-          for (final link in List<Ax25Link>.of(_activeLinks)) {
-            link.resumeAll();
-          }
+        if (event.busy != _channelBusy) {
+          _channelBusy = event.busy;
+          _applyBusyToLinks();
         }
       case OverheardEvent():
       case PathReportEvent():
@@ -198,16 +240,60 @@ final class Ax25Host {
     }
   }
 
-  void _forEachMatchingFrom(LinkAddress? from, void Function(Ax25Link link) action) {
-    if (from == null || from.isEveryone) {
-      for (final link in List<Ax25Link>.of(_activeLinks)) {
-        action(link);
-      }
+  void _openBracket(ReceivingEvent event) {
+    final now = clock.now;
+    final end = event.expectedEnd < now ? now : event.expectedEnd;
+    final deadline = end + decodeLimit;
+    _openBrackets.add(_OpenBracket(_nextBracketSeq++, event.from));
+    _brackets++;
+    if (_bracketDeadline == null || deadline > _bracketDeadline!) {
+      _bracketDeadline = deadline;
+    }
+    _syncBracketBound();
+    _applyBusyToLinks();
+  }
+
+  void _closeBracket(LinkAddress? from) {
+    final index = _openBrackets.indexWhere((bracket) => bracket.from == from);
+    if (index < 0) return;
+    final bracket = _openBrackets.removeAt(index);
+    if (bracket.seq <= _droppedBracketThrough) return;
+    if (_brackets > 0) _brackets--;
+    if (_brackets == 0) _bracketDeadline = null;
+    _syncBracketBound();
+    _applyBusyToLinks();
+  }
+
+  void _syncBracketBound() {
+    _bracketBoundTimer?.cancel();
+    _bracketBoundTimer = null;
+    if (_disposed || _brackets == 0 || _bracketDeadline == null) return;
+    var remaining = _bracketDeadline! - clock.now;
+    if (remaining.isNegative) remaining = Duration.zero;
+    if (remaining == Duration.zero) {
+      _onBracketBound();
       return;
     }
-    final key = from.key;
+    _bracketBoundTimer = clock.schedule(remaining, _onBracketBound);
+  }
+
+  void _onBracketBound() {
+    _bracketBoundTimer = null;
+    if (_disposed || _brackets == 0 || _bracketDeadline == null) return;
+    if (clock.now < _bracketDeadline!) {
+      _syncBracketBound();
+      return;
+    }
+    _droppedBracketThrough = _nextBracketSeq - 1;
+    _brackets = 0;
+    _bracketDeadline = null;
+    _applyBusyToLinks();
+  }
+
+  void _applyBusyToLinks() {
+    final busy = _busy;
     for (final link in List<Ax25Link>.of(_activeLinks)) {
-      if (link._remoteAddressKey == key) action(link);
+      link._applyBusy(busy);
     }
   }
 
@@ -253,6 +339,8 @@ final class Ax25Host {
   Future<void> close() async {
     if (_disposed) return;
     _disposed = true;
+    _bracketBoundTimer?.cancel();
+    _bracketBoundTimer = null;
     await _subscription.cancel();
     for (final link in List<Ax25Link>.of(_activeLinks)) {
       link.dispose();
@@ -260,7 +348,17 @@ final class Ax25Host {
     _activeLinks.clear();
     _links.clear();
     _outstanding.clear();
+    _ordinaryTo.clear();
+    _ordinaryAhead.clear();
+    _openBrackets.clear();
   }
+}
+
+final class _OpenBracket {
+  _OpenBracket(this.seq, this.from);
+
+  final int seq;
+  final LinkAddress? from;
 }
 
 final class _OutstandingSend {
@@ -312,6 +410,9 @@ final class Ax25Link implements LinkTimerScheduler {
       tm201: options.tm201,
     );
 
+    if (!_plainLink) _applyTuning(null);
+
+    final defaultSrtMs = _plainLink ? options.t1.inMilliseconds / 2.0 : LinkTuner.firstContactT1.inMilliseconds / 2.0;
     final hooks = SdlHooks(
       sendFrame: (frame) => _host._sendFrameForLink(this, frame),
       emitUpward: _onUpwardSignal,
@@ -320,7 +421,6 @@ final class Ax25Link implements LinkTimerScheduler {
       onLmSeizeRequest: _scheduleLmSeizeRequest,
       onDispatchFinished: _onDispatchFinished,
       onIdle: _onDriverIdle,
-      canSendIFrame: () => _inFlightTag == null || _disposed,
     );
     _driver = SdlDriver(
       kind: SdlMachineKind.dataLink,
@@ -333,7 +433,7 @@ final class Ax25Link implements LinkTimerScheduler {
       autoDrainIFrameQueue: true,
       t3: options.t3,
       tm201: options.tm201,
-      freezeT1V: _plainLink,
+      defaultSrtMs: defaultSrtMs,
       initialT2Ms: options.t2.inMilliseconds,
     );
   }
@@ -355,25 +455,38 @@ final class Ax25Link implements LinkTimerScheduler {
   void Function(MdlSignal signal)? onMdlSignal;
 
   int? _lastSentTag;
-  int? _inFlightTag;
   _PendingT1? _pendingT1;
   Duration? _perBurstT1;
-  int _bracketHoldCount = 0;
   bool _plainLink = false;
   bool _disposed = false;
+  bool _pendingConnectRetune = false;
+
+  // LinkHolds from packet.net Ax25Listener.cs lines 272-345: busy holds
+  // T1/T3/TM201, capped at 4*T1V from the start of the episode.
+  bool _busy = false;
+  bool _holdOverridden = false;
+  ClockTimer? _holdCeiling;
+  int _holdEpisode = 0;
+  bool _heldT1 = false;
+  bool _heldT3 = false;
+  bool _heldTm201 = false;
 
   String get state => _driver.state;
   Stream<DataLinkSignal> get signals => _signals.stream;
   Stream<MdlSignal> get mdlSignals => _mdlSignals.stream;
   bool get isNegotiatingXid => _mdl.isNegotiating;
 
-  void connect({bool? extended}) {
+  void connect({bool? extended, List<Callsign>? digipeaters}) {
     if (_disposed) throw StateError('The link is disposed');
     if (state != 'Disconnected') {
       throw StateError('Cannot connect in state $state');
     }
+    if (digipeaters != null) {
+      context.digipeaters = List<Callsign>.unmodifiable(digipeaters);
+    }
     if (extended != null) {
       context.isExtended = extended;
+      context.version22 = extended;
       if (extended) {
         context.srejEnabled = true;
         context.implicitReject = false;
@@ -392,12 +505,12 @@ final class Ax25Link implements LinkTimerScheduler {
     _driver.postEvent(const SdlEvent(Ax25Event.dlDisconnectRequest));
   }
 
-  void sendData(List<int> data, {int pid = Ax25Pid.noLayer3}) {
-    _driver.postEvent(SdlEvent.data(Ax25Event.dlDataRequest, data, pid: pid));
+  void sendData(List<int> data, {int pid = Ax25Pid.noLayer3, List<Callsign>? digipeaters}) {
+    _driver.postEvent(SdlEvent.data(Ax25Event.dlDataRequest, data, pid: pid, digipeaters: digipeaters));
   }
 
-  void sendUnitData(List<int> data, {int pid = Ax25Pid.noLayer3}) {
-    _driver.postEvent(SdlEvent.data(Ax25Event.dlUnitDataRequest, data, pid: pid));
+  void sendUnitData(List<int> data, {int pid = Ax25Pid.noLayer3, List<Callsign>? digipeaters}) {
+    _driver.postEvent(SdlEvent.data(Ax25Event.dlUnitDataRequest, data, pid: pid, digipeaters: digipeaters));
   }
 
   void flowOff() => _driver.postEvent(const SdlEvent(Ax25Event.dlFlowOffRequest));
@@ -409,6 +522,8 @@ final class Ax25Link implements LinkTimerScheduler {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _holdCeiling?.cancel();
+    _holdCeiling = null;
     _inner.cancel('T1');
     _inner.cancel('T2');
     _inner.cancel('T3');
@@ -449,12 +564,14 @@ final class Ax25Link implements LinkTimerScheduler {
 
   void _onUpwardSignal(DataLinkSignal signal) {
     if (signal.type == DataLinkSignalType.connectConfirm || signal.type == DataLinkSignalType.connectIndication) {
-      // Retune after the connect transition from the newest link state
-      // (packet.net#1009, pdn-soundmodem#1056).
-      _applyTuning(context.linkState);
+      // Retune after the whole connect transition has finished: the table
+      // still writes SRT/T1V after raising the indication (packet.net#1009,
+      // pdn-soundmodem#1056).
+      _pendingConnectRetune = true;
     } else if (signal.type == DataLinkSignalType.disconnectConfirm ||
         signal.type == DataLinkSignalType.disconnectIndication) {
       _perBurstT1 = null;
+      _pendingConnectRetune = false;
     }
     onSignal?.call(signal);
     if (!_signals.isClosed) _signals.add(signal);
@@ -467,6 +584,12 @@ final class Ax25Link implements LinkTimerScheduler {
 
   void _onDispatchFinished() {
     _lastSentTag = null;
+    if (_pendingConnectRetune) {
+      _pendingConnectRetune = false;
+      if (!_disposed && state == 'Connected') {
+        _applyTuning(context.linkState);
+      }
+    }
   }
 
   bool _scheduleLmSeizeRequest() {
@@ -488,7 +611,6 @@ final class Ax25Link implements LinkTimerScheduler {
   void _onTransmitted(int tag, TransmittedEvent event) {
     if (_disposed) return;
     if (!_plainLink) _applyT1FromBurst(event);
-    if (_inFlightTag == tag) _inFlightTag = null;
     final pending = _pendingT1;
     if (pending != null && pending.tag == tag) {
       _pendingT1 = null;
@@ -525,7 +647,6 @@ final class Ax25Link implements LinkTimerScheduler {
 
   void _onDropped(int tag, DropReason reason) {
     if (_disposed) return;
-    if (_inFlightTag == tag) _inFlightTag = null;
     final pending = _pendingT1;
     if (pending != null && pending.tag == tag) {
       _pendingT1 = null;
@@ -537,18 +658,22 @@ final class Ax25Link implements LinkTimerScheduler {
   void _onLinkState(LinkStateEvent event) {
     if (_disposed) return;
     context.linkState = event;
-    if (event.knowledge == LinkKnowledge.configured) _plainLink = true;
-    _applyTuning(event);
+    if (event.knowledge == LinkKnowledge.configured) {
+      if (!_plainLink) {
+        _plainLink = true;
+        final modulusClamp = modulusOf(context) - 1;
+        context.k = options.k > modulusClamp ? modulusClamp : options.k;
+        context.t1vMs = options.t1.inMilliseconds.toDouble();
+        context.srtMs = context.t1vMs / 2;
+      }
+      return;
+    }
+    if (!_plainLink) _applyTuning(event);
   }
 
   void _applyTuning(LinkStateEvent? state) {
+    if (_plainLink) return;
     final modulusClamp = modulusOf(context) - 1;
-    if (_plainLink) {
-      context.k = options.k > modulusClamp ? modulusClamp : options.k;
-      context.t1vMs = options.t1.inMilliseconds.toDouble();
-      context.srtMs = context.t1vMs / 2;
-      return;
-    }
     final tuning = LinkTuner.compute(
       state == null ? LinkView.firstContact : LinkView.fromLinkState(state),
     );
@@ -583,15 +708,63 @@ final class Ax25Link implements LinkTimerScheduler {
     context.srtMs = context.t1vMs / 2;
   }
 
-  void _onBracketStart() {
-    _bracketHoldCount++;
-    _inner.holdTimer('T1');
+  // --- LinkHolds ----------------------------------------------------
+  void _applyBusy(bool busy) {
+    if (_disposed) return;
+    _busy = busy;
+    _applyHolds();
   }
 
-  void _onBracketEnd() {
-    if (_bracketHoldCount == 0) return;
-    _bracketHoldCount--;
-    _inner.releaseTimer('T1');
+  void _applyHolds() {
+    if (_disposed) return;
+    final wanted = _busy;
+    if (!wanted) {
+      _holdOverridden = false;
+      _holdCeiling?.cancel();
+      _holdCeiling = null;
+      _holdEpisode++;
+    } else if (!_holdOverridden && _holdCeiling == null) {
+      final mine = ++_holdEpisode;
+      final delay = Duration(microseconds: (context.t1vMs * 4000).round());
+      _holdCeiling = _host.clock.schedule(delay, () => _onHoldCeiling(mine));
+    }
+    _setHeld('T1', wanted && !_holdOverridden);
+    _setHeld('T3', _busy && !_holdOverridden);
+    _setHeld('TM201', _busy && !_holdOverridden);
+  }
+
+  void _onHoldCeiling(int mine) {
+    if (_disposed || _holdOverridden || mine != _holdEpisode) return;
+    _holdOverridden = true;
+    _holdCeiling = null;
+    _setHeld('T1', false);
+    _setHeld('T3', false);
+    _setHeld('TM201', false);
+  }
+
+  void _setHeld(String name, bool held) {
+    final current = switch (name) {
+      'T1' => _heldT1,
+      'T3' => _heldT3,
+      'TM201' => _heldTm201,
+      _ => false,
+    };
+    if (current == held) return;
+    switch (name) {
+      case 'T1':
+        _heldT1 = held;
+      case 'T3':
+        _heldT3 = held;
+      case 'TM201':
+        _heldTm201 = held;
+      default:
+        return;
+    }
+    if (held) {
+      _inner.holdTimer(name);
+    } else {
+      _inner.releaseTimer(name);
+    }
   }
 
   // --- LinkTimerScheduler -------------------------------------------
@@ -601,11 +774,7 @@ final class Ax25Link implements LinkTimerScheduler {
     if (name == 'T1') {
       final tag = _lastSentTag;
       _inner.cancel('T1');
-      if (tag != null) {
-        _pendingT1 = _PendingT1(tag, onExpiry);
-        return;
-      }
-      _pendingT1 = _PendingT1(null, onExpiry);
+      _pendingT1 = _PendingT1(tag, onExpiry);
       return;
     }
     _inner.arm(name, duration, onExpiry);
@@ -613,9 +782,6 @@ final class Ax25Link implements LinkTimerScheduler {
 
   void _armInnerT1(Duration duration, void Function() onExpiry) {
     _inner.arm('T1', duration, onExpiry);
-    if (_bracketHoldCount > 0) {
-      _inner.holdTimer('T1');
-    }
   }
 
   @override

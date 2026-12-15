@@ -35,7 +35,6 @@ final class SdlHooks {
     this.onSetVersion20Defaults,
     this.onDispatchFinished,
     this.onIdle,
-    this.canSendIFrame,
   });
 
   final void Function(Ax25Frame frame) sendFrame;
@@ -57,9 +56,6 @@ final class SdlHooks {
 
   /// Called when a driver has finished all work for a posted input.
   final void Function()? onIdle;
-
-  /// Gates handing the next queued I-frame to the lower layer.
-  final bool Function()? canSendIFrame;
 }
 
 /// Carries the running state of one transition's action chain.

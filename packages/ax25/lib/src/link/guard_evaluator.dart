@@ -141,7 +141,7 @@ bool evaluateGuardAtom(
     case Ax25Guard.srejEnabled:
       return ctx.srejEnabled;
     case Ax25Guard.version22:
-      return ctx.isExtended;
+      return ctx.version22;
     case Ax25Guard.srejectExceptionGt0:
       return ctx.srejExceptionCount > 0;
     case Ax25Guard.ableToEstablish:

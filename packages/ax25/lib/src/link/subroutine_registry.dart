@@ -1,5 +1,6 @@
 import 'package:ax25sdl/ax25sdl.dart';
 
+import 'event.dart';
 import 'guard_evaluator.dart';
 import 'loop_executor.dart';
 import 'transition_context.dart';
@@ -8,8 +9,7 @@ import 'transition_context.dart';
 final class DefaultSubroutineRegistry implements SubroutineInvoker {
   DefaultSubroutineRegistry({
     List<SubroutinesPage> pages = const <SubroutinesPage>[],
-    void Function(String name)? onUnknown,
-  }) : _onUnknown = onUnknown ?? ((_) {}) {
+  }) {
     for (final page in pages) {
       for (final spec in page.subroutines) {
         _specs[spec.name] = spec;
@@ -18,7 +18,6 @@ final class DefaultSubroutineRegistry implements SubroutineInvoker {
   }
 
   final Map<String, SubroutineSpec> _specs = <String, SubroutineSpec>{};
-  final void Function(String name) _onUnknown;
   SdlActionExecutor? _dispatcher;
   GuardEvaluator? _guards;
 
@@ -71,8 +70,10 @@ final class DefaultSubroutineRegistry implements SubroutineInvoker {
     }
     final spec = _specs[canonical];
     if (spec == null) {
-      _onUnknown(name);
-      return;
+      throw SdlTableException(
+        SdlTableErrorKind.unknownSubroutine,
+        'subroutine call $name does not match any subroutine (tried $canonical)',
+      );
     }
     if (forcePf != null) {
       tx.pending.pfBit = forcePf;
@@ -83,12 +84,24 @@ final class DefaultSubroutineRegistry implements SubroutineInvoker {
   void _walk(SubroutineSpec spec, TransitionContext tx) {
     final dispatcher = _dispatcher;
     final guards = _guards;
-    if (dispatcher == null || guards == null) return;
-    for (final path in spec.paths) {
-      if (!guards.evaluate(path.guard)) continue;
-      executeWithLoops(path.actions, path.loops, dispatcher, guards, tx, 'subroutine:${spec.name}');
-      return;
+    if (dispatcher == null || guards == null) {
+      throw StateError('subroutine registry is not wired');
     }
+    final matching = spec.paths.where((path) => guards.evaluate(path.guard)).toList();
+    if (matching.isEmpty) {
+      throw SdlTableException(
+        SdlTableErrorKind.noSubroutinePath,
+        'subroutine ${spec.name}: no path guard matched',
+      );
+    }
+    if (matching.length > 1) {
+      throw SdlTableException(
+        SdlTableErrorKind.ambiguousSubroutinePath,
+        'subroutine ${spec.name}: ${matching.length} paths match (${matching.map((p) => p.id).join(', ')})',
+      );
+    }
+    final path = matching.single;
+    executeWithLoops(path.actions, path.loops, dispatcher, guards, tx, 'subroutine:${spec.name}');
   }
 }
 

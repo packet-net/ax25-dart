@@ -80,7 +80,6 @@ final class SdlDriver {
     this.autoDrainIFrameQueue = true,
     this.t3 = const Duration(seconds: 30),
     this.tm201 = const Duration(seconds: 3),
-    this.freezeT1V = false,
     this.defaultSrtMs = 3000,
     this.initialT2Ms = 3000,
   }) : _state = initialState {
@@ -92,7 +91,6 @@ final class SdlDriver {
       t3Ms: t3,
       tm201Ms: tm201,
       onTimerExpiry: _onTimerExpiry,
-      freezeT1V: freezeT1V,
       defaultSrtMs: defaultSrtMs,
       initialT2Ms: initialT2Ms,
     );
@@ -109,7 +107,6 @@ final class SdlDriver {
   final bool autoDrainIFrameQueue;
   final Duration t3;
   final Duration tm201;
-  final bool freezeT1V;
   final double defaultSrtMs;
   final int initialT2Ms;
 
@@ -286,12 +283,6 @@ final class SdlDriver {
     _currentTrigger = event;
     try {
       final rawMatch = _findMatchingTransition(page, event);
-      if (rawMatch == null) {
-        record.transitionId = 'unhandled';
-        record.stateAfter = _state;
-        return;
-      }
-
       final match = kind == SdlMachineKind.dataLink ? _resolveDmDegradeMatch(rawMatch, page, event) : rawMatch;
       record.transitionId = match.id;
       final stateBefore = _state;
@@ -310,6 +301,12 @@ final class SdlDriver {
       );
       if (kind == SdlMachineKind.dataLink) {
         _applyPreExecutionQuirks(match, event);
+        if (event.name == Ax25Event.dlFlowOffRequest || event.name == Ax25Event.dlFlowOnRequest) {
+          // figc4.4 t05/t06 omit the N(r) := V(r) staging before RNR/RR;
+          // the SDL assumes V(r) implicitly (packet.net ActionDispatcher
+          // BuildSFrame remarks). Supply it explicitly for these two verbs.
+          tx.pending.nr = context.vr;
+        }
       }
       executeWithLoops(match.actions, match.loops, _dispatcher, _guards, tx, _state);
       _state = kind == SdlMachineKind.dataLink ? _resolveNextState(match) : match.next;
@@ -327,18 +324,37 @@ final class SdlDriver {
     }
   }
 
-  TransitionSpec? _findMatchingTransition(StatePage page, SdlEvent event) {
-    for (final transition in page.transitions) {
-      if (transition.on != event.name) continue;
-      if (!_guards.evaluate(transition.guard)) continue;
-      return transition;
+  TransitionSpec _findMatchingTransition(StatePage page, SdlEvent event) {
+    final candidates = page.transitions.where((transition) => transition.on == event.name).toList();
+    if (candidates.isEmpty) {
+      throw SdlTableException(
+        SdlTableErrorKind.noTransition,
+        'state $_state has no transition for ${event.name.canonical}',
+      );
     }
-    return null;
+    final matching = <TransitionSpec>[];
+    for (final transition in candidates) {
+      if (_guards.evaluate(transition.guard)) matching.add(transition);
+    }
+    if (matching.isEmpty) {
+      throw SdlTableException(
+        SdlTableErrorKind.noGuardMatch,
+        'state $_state, event ${event.name.canonical}: no guard matched (${candidates.map((t) => t.id).join(', ')})',
+      );
+    }
+    if (matching.length > 1) {
+      throw SdlTableException(
+        SdlTableErrorKind.ambiguousTransition,
+        'state $_state, event ${event.name.canonical}: ${matching.length} transitions match '
+        '(${matching.map((t) => t.id).join(', ')})',
+      );
+    }
+    return matching.single;
   }
 
   TransitionSpec _resolveDmDegradeMatch(TransitionSpec match, StatePage page, SdlEvent event) {
     if (!context.quirks.ax25Spec48DmRejectionDegradesToV20 ||
-        !context.isExtended ||
+        !context.version22 ||
         event.name != Ax25Event.dmReceived ||
         (event.frame?.pollFinal ?? false) != true ||
         match.from != 'AwaitingV22Connection') {
@@ -351,14 +367,16 @@ final class SdlDriver {
   }
 
   void _applyPreExecutionQuirks(TransitionSpec match, SdlEvent event) {
-    if (context.isExtended && match.from == 'AwaitingV22Connection') {
+    if (context.version22 && match.from == 'AwaitingV22Connection') {
       if (event.name == Ax25Event.frmrReceived && context.quirks.ax25Spec45FrmrFallbackReestablishesV20) {
         context.isExtended = false;
+        context.version22 = false;
       }
       if (event.name == Ax25Event.dmReceived &&
           (event.frame?.pollFinal ?? false) &&
           context.quirks.ax25Spec48DmRejectionDegradesToV20) {
         context.isExtended = false;
+        context.version22 = false;
       }
     }
   }
@@ -494,7 +512,6 @@ final class SdlDriver {
 
   void _drainIFrameQueue() {
     while (context.iFrameQueue.isNotEmpty) {
-      if (!(hooks.canSendIFrame?.call() ?? true)) break;
       final head = context.iFrameQueue.first;
       if (head.originalNs != null) {
         if (context.peerReceiverBusy) break;
@@ -505,7 +522,12 @@ final class SdlDriver {
         continue;
       }
       if (!_canTransmitIFrame()) break;
-      final event = SdlEvent.data(Ax25Event.iFramePopsOffQueue, head.data, pid: head.pid);
+      final event = SdlEvent.data(
+        Ax25Event.iFramePopsOffQueue,
+        head.data,
+        pid: head.pid,
+        digipeaters: head.digipeaters,
+      );
       final record = SdlDispatchRecord(event: event);
       _dispatchFigure(event, record);
       final temp = SdlPostResult()..root = record;

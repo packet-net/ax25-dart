@@ -175,6 +175,10 @@ final class Ax25SessionContext {
 
   Ax25SessionQuirks quirks;
 
+  /// The session's configured digipeater path, in source-to-destination
+  /// transmission order. Empty for a direct link.
+  List<Callsign> digipeaters = const <Callsign>[];
+
   // Sequence variables and retry counter.
   int vs = 0;
   int va = 0;
@@ -199,7 +203,14 @@ final class Ax25SessionContext {
   int n1 = 256;
   int n2 = 10;
   int k = 4;
+
+  /// The modulo-128 capability (SABME/extended arithmetic and frame coding).
   bool isExtended = false;
+
+  /// The version 2.2 flag selected by the Set Version 2.0 / 2.2 boxes. Kept
+  /// separate from [isExtended]: a mod-8 link can still be a v2.2 link with
+  /// SREJ negotiated, and the SDL guard `version_2_2` asks this flag.
+  bool version22 = false;
   bool srejEnabled = false;
   bool segmenterReassemblerEnabled = false;
   bool halfDuplex = true;
@@ -289,6 +300,7 @@ void copyNegotiatedParameters(Ax25SessionContext from, Ax25SessionContext to) {
   to.n2 = from.n2;
   to.k = from.k;
   to.isExtended = from.isExtended;
+  to.version22 = from.version22;
   to.srejEnabled = from.srejEnabled;
   to.implicitReject = from.implicitReject;
   to.halfDuplex = from.halfDuplex;
@@ -305,6 +317,7 @@ void prepareMdlContext(Ax25SessionContext link, Ax25SessionContext mdlCtx) {
   mdlCtx.n2 = link.n2;
   mdlCtx.k = link.k;
   mdlCtx.isExtended = link.isExtended;
+  mdlCtx.version22 = link.version22;
   mdlCtx.srejEnabled = link.srejEnabled;
   mdlCtx.implicitReject = link.implicitReject;
   mdlCtx.halfDuplex = link.halfDuplex;

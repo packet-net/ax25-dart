@@ -19,7 +19,6 @@ final class ActionDispatcher implements SdlActionExecutor {
     required this.t3Ms,
     required this.tm201Ms,
     required this.onTimerExpiry,
-    this.freezeT1V = false,
     this.defaultSrtMs = 3000,
     this.initialT2Ms = 3000,
   });
@@ -27,7 +26,6 @@ final class ActionDispatcher implements SdlActionExecutor {
   final Duration t3Ms;
   final Duration tm201Ms;
   final void Function(String name) onTimerExpiry;
-  final bool freezeT1V;
   final double defaultSrtMs;
   final int initialT2Ms;
 
@@ -117,14 +115,7 @@ final class ActionDispatcher implements SdlActionExecutor {
         }
         return;
       case Ax25ActionVerb.clearExceptionConditions:
-        ctx.peerReceiverBusy = false;
-        ctx.ownReceiverBusy = false;
-        ctx.rejectException = false;
-        ctx.selectiveRejectException = false;
-        ctx.srejExceptionCount = 0;
-        ctx.acknowledgePending = false;
-        sched.cancel('T2');
-        ctx.iFrameQueue.clear();
+        tx.subroutines.invoke('Clear_Exception_Conditions', tx);
         return;
 
       // --- Timers ----------------------------------------------------
@@ -171,12 +162,14 @@ final class ActionDispatcher implements SdlActionExecutor {
 
       // --- Version and link parameters ------------------------------
       case Ax25ActionVerb.setVersion22:
+        ctx.version22 = true;
         ctx.isExtended = true;
         ctx.srejEnabled = true;
         ctx.implicitReject = false;
         ctx.rejectMode = RejectMode.selective;
         return;
       case Ax25ActionVerb.setVersion20:
+        ctx.version22 = false;
         ctx.isExtended = false;
         ctx.srejEnabled = false;
         ctx.implicitReject = true;
@@ -189,6 +182,7 @@ final class ActionDispatcher implements SdlActionExecutor {
           ctx.halfDuplex = true;
           ctx.implicitReject = true;
           ctx.srejEnabled = false;
+          ctx.version22 = false;
           ctx.isExtended = false;
           ctx.n1 = 256;
           ctx.k = 7;
@@ -236,7 +230,7 @@ final class ActionDispatcher implements SdlActionExecutor {
         ctx.isExtended = true;
         return;
       case Ax25ActionVerb.n1Assign2048:
-        ctx.n1 = 256;
+        ctx.n1 = 2048;
         return;
       case Ax25ActionVerb.kAssign8:
         ctx.k = 8;
@@ -251,23 +245,23 @@ final class ActionDispatcher implements SdlActionExecutor {
         ctx.n2 = 10;
         return;
       case Ax25ActionVerb.srtAssignInitialDefault:
-        if (!freezeT1V) ctx.srtMs = defaultSrtMs;
+        ctx.srtMs = defaultSrtMs;
         return;
       case Ax25ActionVerb.t1vAssign2TimesSrt:
-        if (!freezeT1V) ctx.t1vMs = ctx.srtMs * 2;
+        ctx.t1vMs = ctx.srtMs * 2;
         return;
       case Ax25ActionVerb.nextT1Assign2TimesSrt:
-        if (!freezeT1V) ctx.t1vMs = ctx.srtMs * 2;
+        ctx.t1vMs = ctx.srtMs * 2;
         return;
       case Ax25ActionVerb.nextT1AssignRcTimes025PlusSrtTimes2:
-        if (!freezeT1V) ctx.t1vMs = ctx.rc * 250 + ctx.srtMs * 2;
+        ctx.t1vMs = ctx.rc * 250 + ctx.srtMs * 2;
         ctx.t1HadExpired = false;
         return;
       case Ax25ActionVerb.srtAssign7Srt8PlusT18RemainingTimeOnT1WhenLastStopped8:
         var sample = ctx.t1vMs - ctx.t1RemainingWhenLastStoppedMs;
         if (sample < 0) sample = 0;
         final clean = ctx.t1RemainingWhenLastStoppedMs > 0;
-        if (!freezeT1V && (!ctx.quirks.ax25Spec41KarnSrtSampling || clean)) {
+        if (!ctx.quirks.ax25Spec41KarnSrtSampling || clean) {
           ctx.srtMs = 0.875 * ctx.srtMs + 0.125 * sample;
         }
         ctx.t1HadExpired = false;
@@ -640,6 +634,7 @@ final class ActionDispatcher implements SdlActionExecutor {
             Ax25Frame.xid(
               destination: ctx.remote,
               source: ctx.local,
+              digipeaters: _framePath(tx),
               info: info,
               isCommand: true,
               pollFinal: true,
@@ -867,17 +862,34 @@ final class ActionDispatcher implements SdlActionExecutor {
 
 Duration _ms(double milliseconds) => Duration(milliseconds: milliseconds.round());
 
-List<Callsign> _reversedTriggerPath(TransitionContext tx) {
+List<Callsign> _framePath(TransitionContext tx) {
   final frame = tx.event.frame;
-  if (frame == null || frame.digipeaters.isEmpty) return const <Callsign>[];
-  return frame.reversePath;
+  if (frame != null && frame.digipeaters.isNotEmpty) return frame.reversePath;
+  if (tx.event.digipeaters != null) return tx.event.digipeaters!;
+  return tx.context.digipeaters;
+}
+
+int _requirePendingNr(TransitionContext tx) {
+  final nr = tx.pending.nr;
+  if (nr == null) {
+    throw StateError('${tx.event.name.canonical}: frame emission has no staged N(r)');
+  }
+  return nr;
+}
+
+int _requirePendingNs(TransitionContext tx) {
+  final ns = tx.pending.ns;
+  if (ns == null) {
+    throw StateError('${tx.event.name.canonical}: frame emission has no staged N(s)');
+  }
+  return ns;
 }
 
 Ax25Frame _buildSFrame(TransitionContext tx, Ax25FrameType type, {required bool isCommand}) {
   final ctx = tx.context;
-  final nr = tx.pending.nr ?? ctx.vr;
+  final nr = _requirePendingNr(tx);
   final pf = tx.pending.pfBit ?? false;
-  final digipeaters = _reversedTriggerPath(tx);
+  final digipeaters = _framePath(tx);
   switch (type) {
     case Ax25FrameType.rr:
       return Ax25Frame.rr(
@@ -926,7 +938,7 @@ Ax25Frame _buildSFrame(TransitionContext tx, Ax25FrameType type, {required bool 
 
 Ax25Frame _buildUFrame(TransitionContext tx, Ax25FrameType type, bool isCommand, bool? pfOverride) {
   final ctx = tx.context;
-  final digipeaters = _reversedTriggerPath(tx);
+  final digipeaters = _framePath(tx);
   final pf = pfOverride ?? tx.pending.pfBit ?? false;
   switch (type) {
     case Ax25FrameType.sabm:
@@ -978,7 +990,7 @@ Ax25Frame _buildUiFrame(TransitionContext tx) {
   return Ax25Frame.ui(
     destination: ctx.remote,
     source: ctx.local,
-    digipeaters: _reversedTriggerPath(tx),
+    digipeaters: _framePath(tx),
     info: data,
     pid: tx.event.pid ?? Ax25Pid.noLayer3,
     isCommand: true,
@@ -992,15 +1004,15 @@ void _emitIFrame(TransitionContext tx) {
   if (data == null) {
     throw StateError('I Command requires a payload');
   }
-  final ns = tx.pending.ns ?? ctx.vs;
-  final nr = tx.pending.nr ?? ctx.vr;
+  final ns = _requirePendingNs(tx);
+  final nr = _requirePendingNr(tx);
   final pf = tx.pending.pfBit ?? false;
   final pid = tx.event.pid ?? Ax25Pid.noLayer3;
   tx.sendFrame(
     Ax25Frame.i(
       destination: ctx.remote,
       source: ctx.local,
-      digipeaters: _reversedTriggerPath(tx),
+      digipeaters: _framePath(tx),
       nr: nr,
       ns: ns,
       info: data,
@@ -1040,7 +1052,24 @@ void _pushFreshIFrame(TransitionContext tx, Ax25ActionVerb verb) {
     throw StateError('${verb.canonical} requires a payload');
   }
   final pid = tx.event.pid ?? Ax25Pid.noLayer3;
-  tx.context.iFrameQueue.add(IFrameEntry(Uint8List.fromList(data), pid));
+  final path = tx.event.digipeaters ?? tx.context.digipeaters;
+  final entry = IFrameEntry(
+    Uint8List.fromList(data),
+    pid,
+    digipeaters: List<Callsign>.unmodifiable(path),
+  );
+  // DL_DATA_request joins the tail. A fresh frame pushed back after popping
+  // (peer busy or window full) re-enters at the head of the fresh entries,
+  // after any old retransmissions already queued.
+  if (tx.event.name == Ax25Event.iFramePopsOffQueue) {
+    var index = 0;
+    while (index < tx.context.iFrameQueue.length && tx.context.iFrameQueue[index].originalNs != null) {
+      index++;
+    }
+    tx.context.iFrameQueue.insert(index, entry);
+  } else {
+    tx.context.iFrameQueue.add(entry);
+  }
   tx.recordInternal(verb, detail: Uint8List.fromList(data));
 }
 
@@ -1057,12 +1086,19 @@ void _pushOldIFrameAt(TransitionContext tx, int ns) {
   final ctx = tx.context;
   final stored = ctx.sentIFrames[ns];
   if (stored == null) return;
-  ctx.iFrameQueue.add(
+  // Old retransmissions re-enter at the head in their own order, ahead of
+  // fresh queued data, after any old entries already queued.
+  var index = 0;
+  while (index < ctx.iFrameQueue.length && ctx.iFrameQueue[index].originalNs != null) {
+    index++;
+  }
+  ctx.iFrameQueue.insert(
+    index,
     IFrameEntry(
       stored.data,
       stored.pid,
       originalNs: ns,
-      digipeaters: _reversedTriggerPath(tx),
+      digipeaters: List<Callsign>.unmodifiable(_framePath(tx)),
     ),
   );
   tx.recordInternal(Ax25ActionVerb.pushOldIFrameOntoQueue, detail: 'I(ns=$ns)');
@@ -1125,6 +1161,7 @@ void _sendXidCommand(TransitionContext tx) {
     Ax25Frame.xid(
       destination: ctx.remote,
       source: ctx.local,
+      digipeaters: _framePath(tx),
       info: info,
       isCommand: true,
       pollFinal: true,
@@ -1139,6 +1176,7 @@ void _sendXidResponse(TransitionContext tx) {
     Ax25Frame.xid(
       destination: ctx.remote,
       source: ctx.local,
+      digipeaters: _framePath(tx),
       info: info,
       isCommand: false,
       pollFinal: true,

@@ -56,7 +56,9 @@ final class ClockTimerScheduler implements LinkTimerScheduler {
     }
   }
 
-  bool _isPaused(String name) => _globalSuspends > 0 || (_holds[name] ?? 0) > 0;
+  // T2 is the maximum delay before an acknowledgement, not a wait for the
+  // peer: a busy channel or a hold on another timer must never freeze it.
+  bool _isPaused(String name) => name != 'T2' && (_globalSuspends > 0 || (_holds[name] ?? 0) > 0);
 
   void _schedule(_ArmedTimer timer, Duration delay) {
     if (delay.isNegative) delay = Duration.zero;
@@ -109,6 +111,7 @@ final class ClockTimerScheduler implements LinkTimerScheduler {
   }
 
   void _pauseNamed(String name) {
+    if (name == 'T2') return;
     final timer = _timers[name];
     if (timer == null || !timer.running || timer.suspended) return;
     timer.remaining = _timeRemaining(timer);
@@ -149,12 +152,14 @@ final class ClockTimerScheduler implements LinkTimerScheduler {
 
   @override
   void holdTimer(String name) {
+    if (name == 'T2') return;
     _holds[name] = (_holds[name] ?? 0) + 1;
     _pauseNamed(name);
   }
 
   @override
   void releaseTimer(String name) {
+    if (name == 'T2') return;
     final count = _holds[name] ?? 0;
     if (count <= 0) return;
     if (count == 1) {
