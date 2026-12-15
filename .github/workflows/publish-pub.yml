@@ -46,6 +46,15 @@ jobs:
       DART_VERSION: 3.13.7
     steps:
       - uses: actions/checkout@v6
+      - name: Check the tools this job needs
+        run: |
+          set -euo pipefail
+          for tool in curl python3; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "::error::this runner has no '$tool': install the package that provides it"
+              exit 1
+            fi
+          done
       # Only GitHub-owned actions may run here, so the Dart SDK is fetched by hand into the
       # runner account's home, pinned, and reused across runs.
       - name: Ensure Dart
@@ -97,6 +106,8 @@ jobs:
       - name: publish modem_host to pub.dev
         if: github.event_name == 'push'
         working-directory: packages/modem_host
+        env:
+          XDG_CONFIG_HOME: ${{ runner.temp }}/dart-config
         run: |
           set -euo pipefail
           response="$(curl -sSf -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
@@ -107,6 +118,7 @@ jobs:
             exit 1
           fi
           export PUB_TOKEN="$token"
+          trap 'dart pub token remove https://pub.dev || true' EXIT
           dart pub token add https://pub.dev --env-var PUB_TOKEN
           dart pub publish --force
 
@@ -121,6 +133,15 @@ jobs:
       DART_VERSION: 3.13.7
     steps:
       - uses: actions/checkout@v6
+      - name: Check the tools this job needs
+        run: |
+          set -euo pipefail
+          for tool in curl python3; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "::error::this runner has no '$tool': install the package that provides it"
+              exit 1
+            fi
+          done
       # Only GitHub-owned actions may run here, so the Dart SDK is fetched by hand into the
       # runner account's home, pinned, and reused across runs.
       - name: Ensure Dart
@@ -172,6 +193,8 @@ jobs:
       - name: publish ax25 to pub.dev
         if: github.event_name == 'push'
         working-directory: packages/ax25
+        env:
+          XDG_CONFIG_HOME: ${{ runner.temp }}/dart-config
         run: |
           set -euo pipefail
           response="$(curl -sSf -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
@@ -182,6 +205,7 @@ jobs:
             exit 1
           fi
           export PUB_TOKEN="$token"
+          trap 'dart pub token remove https://pub.dev || true' EXIT
           dart pub token add https://pub.dev --env-var PUB_TOKEN
           dart pub publish --force
 
@@ -197,6 +221,15 @@ jobs:
       FLUTTER_SHA256: baf7dcc5a3dbba60fe863bf493a6cf203195621f7786eaa5a1bba02cd0d87dd2
     steps:
       - uses: actions/checkout@v6
+      - name: Check the tools this job needs
+        run: |
+          set -euo pipefail
+          for tool in curl sha256sum tar xz; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "::error::this runner has no '$tool': install the package that provides it"
+              exit 1
+            fi
+          done
       # Only GitHub-owned actions may run here, so the Flutter SDK is fetched by hand into the
       # runner account's home, pinned, and reused across runs.
       - name: Ensure Flutter
@@ -262,6 +295,8 @@ jobs:
       - name: publish ax25_ble to pub.dev
         if: github.event_name == 'push'
         working-directory: packages/ax25_ble
+        env:
+          XDG_CONFIG_HOME: ${{ runner.temp }}/dart-config
         run: |
           set -euo pipefail
           response="$(curl -sSf -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
@@ -272,5 +307,6 @@ jobs:
             exit 1
           fi
           export PUB_TOKEN="$token"
+          trap 'dart pub token remove https://pub.dev || true' EXIT
           dart pub token add https://pub.dev --env-var PUB_TOKEN
           flutter pub publish --force

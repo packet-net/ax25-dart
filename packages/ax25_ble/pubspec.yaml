@@ -7,7 +7,7 @@ issue_tracker: https://github.com/packet-net/ax25-dart/issues
 
 environment:
   sdk: ^3.6.0
-  flutter: ">=3.19.0"
+  flutter: ">=3.27.0"
 
 platforms:
   android:

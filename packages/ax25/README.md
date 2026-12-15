@@ -363,13 +363,9 @@ stack acknowledges DISC.
 
 The link tests run on `FakeClock` with paired `FakeModem`s and replay the
 `ax25sdl` golden traces copied from the `dart-backend` branch under
-`test/traces`. Until `ax25sdl` 0.1.0 is on pub.dev, the repository root
-`pubspec.yaml` overrides the `ax25sdl` dependency to main commit
-`8453fcad5f174ea2e53b71e788c70b87a216181a`; the override is dropped once the
-package is published (see the repository README, "Releasing"). Golden-trace
-steps must provide `pf` and the applicable `nr`/`ns` fields; omitting one is
-an error, not a default. The trace runtime seeds `modulo` and `version_2_2`
-independently.
+`test/traces`. Golden-trace steps must provide `pf` and the applicable
+`nr`/`ns` fields; omitting one is an error, not a default. The trace runtime
+seeds `modulo` and `version_2_2` independently.
 
 ## License
 

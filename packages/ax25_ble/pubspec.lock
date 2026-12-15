@@ -289,4 +289,4 @@ packages:
     version: "7.1.0"
 sdks:
   dart: ">=3.13.0 <4.0.0"
-  flutter: ">=3.19.0"
+  flutter: ">=3.27.0"
