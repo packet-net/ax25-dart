@@ -1,4 +1,8 @@
 include: package:lints/recommended.yaml
 
+analyzer:
+  exclude:
+    - packages/ax25_ble/**
+
 formatter:
   page_width: 120

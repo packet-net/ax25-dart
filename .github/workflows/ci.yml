@@ -39,3 +39,44 @@ jobs:
             grep -q 'sdk: flutter' "$p/pubspec.yaml" && continue
             (cd "$p" && dart test)
           done
+
+  flutter:
+    runs-on: [self-hosted, Linux, X64]
+    env:
+      FLUTTER_VERSION: 3.47.8
+      FLUTTER_SHA256: baf7dcc5a3dbba60fe863bf493a6cf203195621f7786eaa5a1bba02cd0d87dd2
+    steps:
+      - uses: actions/checkout@v6
+      # Only GitHub-owned actions may run here, so the Flutter SDK is fetched by hand into the
+      # runner account's home, pinned, and reused across runs.
+      - name: Ensure Flutter
+        run: |
+          d="$HOME/.cache/flutter-sdk-$FLUTTER_VERSION"
+          ok=0
+          if [ -x "$d/bin/flutter" ]; then
+            version="$("$d/bin/flutter" --version 2>/dev/null || true)"
+            case "$version" in
+              *"Flutter $FLUTTER_VERSION "*) ok=1 ;;
+            esac
+          fi
+          if [ "$ok" -ne 1 ]; then
+            rm -rf "$d"
+            tmp="$(mktemp -d)"
+            curl -sSfL -o "$tmp/flutter.tar.xz" "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_$FLUTTER_VERSION-stable.tar.xz"
+            echo "$FLUTTER_SHA256  $tmp/flutter.tar.xz" | sha256sum -c -
+            tar -xJf "$tmp/flutter.tar.xz" -C "$tmp"
+            chmod -R u+x "$tmp/flutter/bin"
+            mkdir -p "$(dirname "$d")" && mv "$tmp/flutter" "$d" && rm -rf "$tmp"
+            "$d/bin/flutter" --version
+          fi
+          echo "$d/bin" >> "$GITHUB_PATH"
+      - run: flutter --version
+      - name: Pub get
+        working-directory: packages/ax25_ble
+        run: flutter pub get
+      - name: Analyze
+        working-directory: packages/ax25_ble
+        run: flutter analyze
+      - name: Test
+        working-directory: packages/ax25_ble
+        run: flutter test

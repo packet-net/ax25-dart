@@ -1,0 +1,20 @@
+name: ax25_ble
+description: Bluetooth LE byte links for KISS TNCs and the TIDRADIO TD-BL-1.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.6.0
+  flutter: ">=3.19.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  modem_host:
+    path: ../modem_host
+  universal_ble: ^3.5.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  lints: ^6.0.0
