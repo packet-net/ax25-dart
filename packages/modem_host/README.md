@@ -57,7 +57,7 @@ The `key` is the CRC-32 of the bytes exactly as in C# `LinkAddress`: polynomial 
 
 ## Capabilities (provisional)
 
-`Modem.capabilities` is a `ModemCapabilities` statement so a host can tell an adaptive modem from a plain one. Upstream has not settled this statement; the fields here are the minimum the KISS shim and an adaptive modem need, and they may change when upstream defines it.
+`Modem.capabilities` is a `ModemCapabilities` statement so a host can tell an adaptive modem from a plain one. Upstream has not settled this statement; the fields here are the minimum `KissModem` and an adaptive modem need, and they may change when upstream defines it.
 
 Every constructor field is optional and defaults to false, so adding a field later does not break a modem that constructs a capability statement without it.
 
@@ -77,6 +77,29 @@ Every constructor field is optional and defaults to false, so adding a field lat
 | `receivingBracket` | `ReceivingEvent` and `BurstFinishedEvent` bracket each received burst. |
 
 `ModemCapabilities.adaptiveModem` has all fields true. `ModemCapabilities.plainModem` has all false, which is a fixed-rate modem without ACKMODE.
+
+## KISS shim
+
+`KissModem` implements the reduced host interface over a KISS TNC on any `ByteLink` (a stream in, a write out, a close and a `closed` future that completes once). The byte link abstraction is in `package:modem_host/modem_host.dart`; TCP, serial and Bluetooth plug in by implementing `ByteLink`.
+
+`KissCodec` encodes KISS frames and `KissDecoder` decodes a byte stream:
+
+- FEND 0xC0, FESC 0xDB, TFEND 0xDC, TFESC 0xDD from the 1987 KISS TNC protocol (`ax25spec/doc/kiss-tnc-protocol.md`, sections 2 and 3). Every byte between delimiters, the command byte included, is escaped.
+- The command byte has the port in the high nibble and the command in the low nibble (0 data, 1 TXDELAY, 2 persistence, 3 slot time, 4 TX tail, 5 full duplex, 6 set hardware, 0x0C ACKMODE).
+- ACKMODE is the G8BPQ command 0x0C (`ax25spec/doc/multi-drop-kiss-operation.md`, "Acknowledgment Mode"): the host sends `FEND (port<<4)|0x0C idHi idLo data FEND` and the TNC echoes `FEND (port<<4)|0x0C idHi idLo FEND` when the frame has been sent.
+- The decoder tolerates arbitrary chunk boundaries, ignores junk before the first FEND and empty frames between FENDs, drops an over-size frame (default cap 8192 unescaped bytes) and resynchronises at the next FEND, discards a malformed escape pair while continuing assembly, and drops a partial frame when a FEND arrives while an escape is pending (that FEND starts the next frame).
+
+`KissConfiguration` has `port` (0 to 15), `ackMode` (off by default), `ackTimeout` (default 2 minutes), `rateBitsPerSecond`, `format` and `datagramRoom`.
+
+- With `ackMode: true` the low 16 bits of the host tag are sent as the ACKMODE id and `TransmittedEvent` is raised when the matching echo arrives; `exactTransmitted` is true. A duplicate echo or an unknown id is ignored. Tags that share their low 16 bits while both are outstanding are not distinguished by the TNC, so their echoes complete the oldest first. If no echo arrives within `ackTimeout`, measured on the injected clock, the datagram ends in `DroppedEvent` with `DropReason.expired` and a later echo is ignored. Dire Wolf does not support ACKMODE: it treats command 0x0C as XKISS and does not transmit such frames, so leave `ackMode` off with Dire Wolf.
+- With `ackMode: false` (the default) the frame goes as a KISS data frame and `TransmittedEvent` is raised when the link write completes; `exactTransmitted` is false and the airtime is estimated from the datagram length and the configured rate.
+- `setIdentity` validates and stores the callsign but does not put it on air; the TNC does its own identification or none. Without an identity `send` returns `SendNoIdentity`.
+- Capabilities: `adaptive` false, `cancel` false, `channelBusy` false, `pathReport` false, `burstNotDecoded` false, `occupancy` false, `overheard` false, `modemSent` false, `expeditedFirstSlot` false, `identified` false, `receivingBracket` false, and `exactTransmitted` from `ackMode`. The shim does not raise `ReceivingEvent` or `BurstFinishedEvent`.
+- Addresses, including key-only addresses, are accepted and ignored: the KISS frame carries the tag id (with ACKMODE) and the datagram only. `LinkState` is one fixed answer from configuration, with knowledge `configured`; the shim reports it on the first send to an address and in `snapshot`.
+- Expedited datagrams go ahead of queued ordinary ones in the shim's own queue only. `cancelTag` and `cancelAddress` return 0 and remove nothing.
+- Received KISS data frames on the configured port are raised as `ReceivedEvent` with `from` null, `protocol` 0x00 (a whole AX.25 frame), `addressing` `Addressing.unknown` and `qualityDb` null. Other ports, parameter commands and empty data frames are ignored.
+- Optional KISS parameter commands are sent only when the host calls `setTxDelay`, `setPersistence` or `setSlotTime`; nothing is sent by default.
+- `close()` drops queued, in-flight and pending ACKMODE datagrams with `DropReason.linkClosed`, closes the event stream and closes the byte link. The same happens when the byte link closes under it. A send after close throws `StateError`.
 
 ## The fake modem
 
