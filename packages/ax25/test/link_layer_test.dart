@@ -38,6 +38,7 @@ void main() {
     test('connects mod 128 with XID negotiation of n1, k, t1 and n2', () async {
       final rig = await Rig.connected(
         extended: true,
+        capabilities: ModemCapabilities.plainModem,
         aOptions: const Ax25LinkOptions(n1: 256, k: 7, n2: 5, t1: Duration(seconds: 4)),
         bOptions: const Ax25LinkOptions(n1: 128, k: 3, n2: 8, t1: Duration(seconds: 6)),
       );
@@ -198,6 +199,55 @@ void main() {
       );
       expect(rig.a.context.peerReceiverBusy, isFalse);
     });
+
+    test('holds T1 through the Receiving/BurstFinished bracket', () async {
+      final rig = await Rig.connected(extended: false);
+      addTearDown(rig.close);
+      rig.aModem.configureLink(
+        LinkAddress.fromAscii(bob.toString()),
+        format: 0,
+        rateBitsPerSecond: 9600,
+        recommendedRateBitsPerSecond: 9600,
+        datagramRoom: 256,
+        burstRoom: 1100,
+        replyWaitUpper: const Duration(milliseconds: 50),
+      );
+      await settle();
+      // LinkTuner's minimum T1 with this advice is 0.05 + 2.5 + 3.75 = 6.3 s.
+      // B's reply will take 8 s on air; its ReceivingEvent opens the bracket on
+      // A as soon as B starts transmitting.
+      rig.bModem.airtime = const Duration(seconds: 8);
+      rig.a.sendData('bracket'.codeUnits);
+      await settle();
+      await pumpFor(rig.clock, const Duration(milliseconds: 20), step: const Duration(milliseconds: 10));
+      expect(rig.a.state, 'Connected');
+      expect(rig.a.isRunning('T1'), isTrue);
+      expect(rig.a.context.t1vMs, LinkTuner.timer(0.05, 9600).inMicroseconds / 1000.0);
+      // Without the bracket hold T1 would have expired at about 6.3 s and
+      // moved A to TimerRecovery.
+      await pumpFor(rig.clock, const Duration(seconds: 7), step: const Duration(milliseconds: 200));
+      expect(rig.a.state, 'Connected');
+      // When B's burst finishes the RR arrives and clears T1.
+      await pumpFor(rig.clock, const Duration(milliseconds: 1300), step: const Duration(milliseconds: 100));
+      expect(rig.a.state, 'Connected');
+      expect(rig.bJournal.data, ['bracket']);
+    });
+
+    test('bounds the window from LinkState burst room', () async {
+      final rig = await Rig.connected(extended: false);
+      addTearDown(rig.close);
+      rig.aModem.configureLink(
+        LinkAddress.fromAscii(bob.toString()),
+        format: 0,
+        rateBitsPerSecond: 1200,
+        recommendedRateBitsPerSecond: 1200,
+        datagramRoom: 256,
+        burstRoom: 550,
+        replyWaitUpper: const Duration(milliseconds: 100),
+      );
+      await settle();
+      expect(rig.a.context.k, 2);
+    });
   });
 
   test('T1 starts at Transmitted, not when the frame is queued', () async {
@@ -208,13 +258,15 @@ void main() {
       LinkAddress.fromAscii(bob.toString()),
       format: 0,
       rateBitsPerSecond: 9600,
+      recommendedRateBitsPerSecond: 9600,
       datagramRoom: 256,
+      burstRoom: 1100,
       replyWaitUpper: const Duration(milliseconds: 100),
     );
     await settle();
-    rig.aModem.airtime = const Duration(seconds: 1);
-    // Occupy the modem for 1 s, then submit the link's frame so it waits in
-    // the modem queue behind the dummy burst.
+    rig.aModem.airtime = const Duration(seconds: 4);
+    // Occupy the modem for 4 s, then submit the link's frame so it waits in
+    // the modem queue behind the dummy burst and goes at 4 to 8 s.
     final dummy = rig.aModem.send(
       <int>[1, 2, 3],
       to: LinkAddress.fromAscii(bob.toString()),
@@ -226,17 +278,14 @@ void main() {
     rig.a.sendData('late'.codeUnits);
     await settle();
     expect(rig.a.state, 'Connected');
-    // At 1.5 s the dummy burst has gone and the data frame is on air; its
-    // Transmitted has not arrived, so T1 has not started and has not expired.
-    await pumpFor(rig.clock, const Duration(milliseconds: 1500), step: const Duration(milliseconds: 50));
+    // T1 with this advice is 0.1 + 2.5 + 3.75 = 6.35 s. If it had started at
+    // enqueue it would have expired at 6.35 s while the frame was still on
+    // air or queued; the frame's Transmitted is not until 8 s.
+    await pumpFor(rig.clock, const Duration(seconds: 7), step: const Duration(milliseconds: 250));
     expect(rig.a.state, 'Connected');
-    // At 2 s the data frame's burst finishes: Transmitted now starts T1
-    // (100 ms reply wait plus about 13 ms ack airtime at 9600 baud).
-    rig.clock.advance(const Duration(milliseconds: 500));
-    await settle();
+    await pumpFor(rig.clock, const Duration(seconds: 1), step: const Duration(milliseconds: 100));
     expect(rig.a.state, 'Connected');
-    rig.clock.advance(const Duration(milliseconds: 200));
-    await settle();
+    await pumpFor(rig.clock, const Duration(milliseconds: 6400), step: const Duration(milliseconds: 200));
     expect(rig.a.state, 'TimerRecovery');
   });
 }

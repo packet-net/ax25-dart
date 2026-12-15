@@ -82,6 +82,7 @@ final class SdlDriver {
     this.tm201 = const Duration(seconds: 3),
     this.freezeT1V = false,
     this.defaultSrtMs = 3000,
+    this.initialT2Ms = 3000,
   }) : _state = initialState {
     _subroutines = subroutines ?? DefaultSubroutineRegistry(pages: _defaultPagesFor(kind));
     _guards = GuardEvaluator(
@@ -93,6 +94,7 @@ final class SdlDriver {
       onTimerExpiry: _onTimerExpiry,
       freezeT1V: freezeT1V,
       defaultSrtMs: defaultSrtMs,
+      initialT2Ms: initialT2Ms,
     );
     if (_subroutines is DefaultSubroutineRegistry) {
       _subroutines.wire(_dispatcher, _guards);
@@ -109,6 +111,7 @@ final class SdlDriver {
   final Duration tm201;
   final bool freezeT1V;
   final double defaultSrtMs;
+  final int initialT2Ms;
 
   late final SubroutineInvoker _subroutines;
   late final GuardEvaluator _guards;

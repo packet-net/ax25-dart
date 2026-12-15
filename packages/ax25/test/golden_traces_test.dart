@@ -114,15 +114,42 @@ void main() {
         // This is a deliberately broken trace pinning the trace-format rule
         // that a step without replayed: asserts no replay. Replay it and
         // expect the harness to reject it.
-        expect(() => _replayTrace(raw, events, expectFailure: true), throwsA(isA<TestFailure>()));
+        expect(() => _replayTrace(raw, events), throwsA(isA<TestFailure>()));
         return;
       }
       _replayTrace(raw, events);
     });
   }
+
+  // The upstream strict-xfail traces document confirmed figure defects. The
+  // default quirk profile corrects them, so the replay above passes. Under the
+  // strictly faithful profile the tables behave as drawn and these stay known
+  // failures, exactly as the upstream traces say.
+  const knownTableFaults = <String, String>{
+    'dl-connect-v22-awaits-v22':
+        'figc4.1/4.2 Disconnected DL_CONNECT_request routes to AwaitingConnection not AwaitingV22Connection; ax25spec#44',
+    'dl-flow-off-sets-busy':
+        'figc4.4 Connected DL_FLOW_OFF_request busy actions on the own_receiver_busy Yes branch; ax25spec#43',
+    'frmr-fallback-downgrades-to-sabm':
+        'figc4.6 AwaitingV22Connection FRMR_received calls Establish Data Link before set_version_2_0; ax25spec#45',
+    'dm-to-sabme-degrades-to-v20':
+        'figc4.6 AwaitingV22Connection DM_received F=1 disconnects without v2.0 fallback; ax25spec#48',
+  };
+  for (final entry in knownTableFaults.entries) {
+    test('known table fault ${entry.key}: ${entry.value}', () {
+      final file = File('test/traces/${entry.key}.trace.yaml');
+      final raw = loadYaml(file.readAsStringSync()) as Map<Object?, Object?>;
+      expect(
+        () => _replayTrace(raw, events, quirks: Ax25SessionQuirks.strictlyFaithful),
+        throwsA(isA<TestFailure>()),
+        reason: entry.value,
+      );
+    });
+  }
 }
 
-void _replayTrace(Map<Object?, Object?> trace, Map<String, Ax25Event> events, {bool expectFailure = false}) {
+void _replayTrace(Map<Object?, Object?> trace, Map<String, Ax25Event> events,
+    {Ax25SessionQuirks quirks = Ax25SessionQuirks.defaults}) {
   final initial = trace['initial'] as Map<Object?, Object?>;
   final state = initial['state'] as String;
   final vars = (initial['variables'] as Map<Object?, Object?>?) ?? const <Object?, Object?>{};
@@ -131,7 +158,7 @@ void _replayTrace(Map<Object?, Object?> trace, Map<String, Ax25Event> events, {b
   final ctx = Ax25SessionContext(
     local: Callsign('LOCAL'),
     remote: Callsign('REMOTE'),
-    quirks: Ax25SessionQuirks.defaults,
+    quirks: quirks,
   );
   void setVar(String key, Object? value) {
     switch (key) {

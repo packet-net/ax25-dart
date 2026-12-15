@@ -76,11 +76,33 @@ final class Rig {
     Ax25LinkOptions aOptions = const Ax25LinkOptions(),
     Ax25LinkOptions bOptions = const Ax25LinkOptions(),
     Duration airtime = const Duration(milliseconds: 20),
+    ModemCapabilities? capabilities,
   }) async {
     final clock = FakeClock();
-    final aModem = FakeModem(clock: clock, airtime: airtime);
-    final bModem = FakeModem(clock: clock, airtime: airtime);
+    final caps = capabilities ?? ModemCapabilities.adaptiveModem;
+    final aModem = FakeModem(clock: clock, airtime: airtime, capabilities: caps);
+    final bModem = FakeModem(clock: clock, airtime: airtime, capabilities: caps);
     aModem.pairWith(bModem);
+    if (caps.adaptive) {
+      aModem.configureLink(
+        LinkAddress.fromAscii(bob.toString()),
+        format: 0,
+        rateBitsPerSecond: 1200,
+        recommendedRateBitsPerSecond: 1200,
+        datagramRoom: 256,
+        burstRoom: 1100,
+        replyWaitUpper: const Duration(milliseconds: 100),
+      );
+      bModem.configureLink(
+        LinkAddress.fromAscii(alice.toString()),
+        format: 0,
+        rateBitsPerSecond: 1200,
+        recommendedRateBitsPerSecond: 1200,
+        datagramRoom: 256,
+        burstRoom: 1100,
+        replyWaitUpper: const Duration(milliseconds: 100),
+      );
+    }
     final aHost = Ax25Host(aModem, identity: alice, clock: clock);
     final bHost = Ax25Host(bModem, identity: bob, clock: clock);
     final a = aHost.addLink(bob, options: aOptions);

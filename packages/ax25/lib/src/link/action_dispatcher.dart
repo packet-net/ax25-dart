@@ -21,6 +21,7 @@ final class ActionDispatcher implements SdlActionExecutor {
     required this.onTimerExpiry,
     this.freezeT1V = false,
     this.defaultSrtMs = 3000,
+    this.initialT2Ms = 3000,
   });
 
   final Duration t3Ms;
@@ -28,6 +29,7 @@ final class ActionDispatcher implements SdlActionExecutor {
   final void Function(String name) onTimerExpiry;
   final bool freezeT1V;
   final double defaultSrtMs;
+  final int initialT2Ms;
 
   @override
   void execute(List<ActionStep> steps, TransitionContext tx, String stateLabel) {
@@ -66,7 +68,7 @@ final class ActionDispatcher implements SdlActionExecutor {
     }
 
     switch (verb) {
-      // ─── Flags ─────────────────────────────────────────────────────
+      // --- Flags -----------------------------------------------------
       case Ax25ActionVerb.setOwnReceiverBusy:
         ctx.ownReceiverBusy = true;
         return;
@@ -84,6 +86,7 @@ final class ActionDispatcher implements SdlActionExecutor {
         return;
       case Ax25ActionVerb.clearAcknowledgePending:
         ctx.acknowledgePending = false;
+        sched.cancel('T2');
         return;
       case Ax25ActionVerb.setLayer3Initiated:
         ctx.layer3Initiated = true;
@@ -120,10 +123,11 @@ final class ActionDispatcher implements SdlActionExecutor {
         ctx.selectiveRejectException = false;
         ctx.srejExceptionCount = 0;
         ctx.acknowledgePending = false;
+        sched.cancel('T2');
         ctx.iFrameQueue.clear();
         return;
 
-      // ─── Timers ────────────────────────────────────────────────────
+      // --- Timers ----------------------------------------------------
       case Ax25ActionVerb.startT1:
         sched.arm('T1', _ms(ctx.t1vMs), () => onTimerExpiry('T1'));
         return;
@@ -152,7 +156,7 @@ final class ActionDispatcher implements SdlActionExecutor {
         sched.resumeAll();
         return;
 
-      // ─── Queue clears / discard no-ops ────────────────────────────
+      // --- Queue clears / discard no-ops ----------------------------
       case Ax25ActionVerb.discardIFrameQueue:
       case Ax25ActionVerb.discardFrameQueue:
       case Ax25ActionVerb.discardIQueueEntries:
@@ -165,7 +169,7 @@ final class ActionDispatcher implements SdlActionExecutor {
       case Ax25ActionVerb.backtrack:
         return;
 
-      // ─── Version and link parameters ──────────────────────────────
+      // --- Version and link parameters ------------------------------
       case Ax25ActionVerb.setVersion22:
         ctx.isExtended = true;
         ctx.srejEnabled = true;
@@ -241,7 +245,7 @@ final class ActionDispatcher implements SdlActionExecutor {
         ctx.k = 32;
         return;
       case Ax25ActionVerb.t2Assign3000:
-        ctx.t2Ms = 3000;
+        ctx.t2Ms = initialT2Ms;
         return;
       case Ax25ActionVerb.n2Assign10:
         ctx.n2 = 10;
@@ -270,7 +274,7 @@ final class ActionDispatcher implements SdlActionExecutor {
         ctx.t1RemainingWhenLastStoppedMs = 0;
         return;
 
-      // ─── Sequence variables and retry counter ─────────────────────
+      // --- Sequence variables and retry counter ---------------------
       case Ax25ActionVerb.vSAssign0:
         ctx.vs = 0;
         return;
@@ -306,7 +310,7 @@ final class ActionDispatcher implements SdlActionExecutor {
         ctx.rc++;
         return;
 
-      // ─── Pending frame staging ────────────────────────────────────
+      // --- Pending frame staging ------------------------------------
       case Ax25ActionVerb.nRAssignVR:
         tx.pending.nr = ctx.vr;
         return;
@@ -328,7 +332,7 @@ final class ActionDispatcher implements SdlActionExecutor {
         tx.pending.pfBit = tx.event.frame?.pollFinal ?? false;
         return;
 
-      // ─── Supervisory frames ───────────────────────────────────────
+      // --- Supervisory frames ---------------------------------------
       case Ax25ActionVerb.rrCommand:
       case Ax25ActionVerb.rrCommandPEq0:
         tx.sendFrame(_buildSFrame(tx, Ax25FrameType.rr, isCommand: true));
@@ -352,7 +356,7 @@ final class ActionDispatcher implements SdlActionExecutor {
         tx.sendFrame(_buildSFrame(tx, Ax25FrameType.srej, isCommand: false));
         return;
 
-      // ─── Unnumbered frames ────────────────────────────────────────
+      // --- Unnumbered frames ----------------------------------------
       case Ax25ActionVerb.ua:
       case Ax25ActionVerb.expeditedUa:
         tx.sendFrame(_buildUFrame(tx, Ax25FrameType.ua, false, null));
@@ -385,7 +389,7 @@ final class ActionDispatcher implements SdlActionExecutor {
         _emitIFrame(tx);
         return;
 
-      // ─── Upper-layer signals ──────────────────────────────────────
+      // --- Upper-layer signals --------------------------------------
       case Ax25ActionVerb.dlConnectConfirm:
         tx.emitSignal(verb, const DataLinkSignal.connectConfirm());
         return;
@@ -459,7 +463,7 @@ final class ActionDispatcher implements SdlActionExecutor {
         tx.emitSignal(verb, const DataLinkSignal.error('add'));
         return;
 
-      // ─── Data-link subroutine calls ───────────────────────────────
+      // --- Data-link subroutine calls -------------------------------
       case Ax25ActionVerb.establishDataLink:
         tx.subroutines.invoke('Establish_Data_Link', tx);
         return;
@@ -493,7 +497,7 @@ final class ActionDispatcher implements SdlActionExecutor {
         tx.subroutines.invoke('Enquiry Response (F = 0)', tx);
         return;
 
-      // ─── Queue and retransmission internals ───────────────────────
+      // --- Queue and retransmission internals -----------------------
       case Ax25ActionVerb.pushOnIFrameQueueNoteWordOrder:
       case Ax25ActionVerb.pushOnIFrameQueue:
       case Ax25ActionVerb.pushIFrameOnIQueue:
@@ -513,7 +517,7 @@ final class ActionDispatcher implements SdlActionExecutor {
         _retrieveStoredVrIFrame(tx);
         return;
 
-      // ─── Link-multiplexer callbacks and queues ────────────────────
+      // --- Link-multiplexer callbacks and queues --------------------
       case Ax25ActionVerb.lmDataRequest:
         tx.recordLm(verb);
         return;
@@ -604,7 +608,7 @@ final class ActionDispatcher implements SdlActionExecutor {
         ctx.lm.currentQueue.insert(0, LmQueueEntry(tx.event, client: tx.event.requestor));
         return;
 
-      // ─── Management data link ─────────────────────────────────────
+      // --- Management data link -------------------------------------
       case Ax25ActionVerb.mdlNegotiateRequest:
         tx.hooks.onMdlNegotiateRequest?.call();
         return;
@@ -798,7 +802,7 @@ final class ActionDispatcher implements SdlActionExecutor {
       case Ax25ActionVerb.setHasBeenDigipeatedFlagInFrame:
         return;
 
-      // ─── Verbs belonging to machines not implemented here ─────────
+      // --- Verbs belonging to machines not implemented here ---------
       case Ax25ActionVerb.accumulateFirstSegment:
       case Ax25ActionVerb.acquisition:
       case Ax25ActionVerb.acuisition:

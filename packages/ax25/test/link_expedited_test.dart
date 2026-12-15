@@ -93,12 +93,16 @@ Ax25Frame _inboundI(Ax25FrameType type,
 void main() {
   test('expedited marking matches the frame predicate for every response type', () async {
     final clock = FakeClock();
-    final fake = FakeModem(clock: clock, airtime: const Duration(milliseconds: 10));
+    final fake = FakeModem(
+      clock: clock,
+      airtime: const Duration(milliseconds: 10),
+      capabilities: ModemCapabilities.plainModem,
+    );
     final modem = RecordingModem(fake);
     final host = Ax25Host(modem, identity: alice, clock: clock);
     addTearDown(host.close);
 
-    final a = host.addLink(bob);
+    final a = host.addLink(bob, options: const Ax25LinkOptions(t2: Duration.zero));
     a.connect(extended: false);
     await settle();
     a.postEvent(
@@ -112,7 +116,7 @@ void main() {
     a.sendData('i'.codeUnits);
     await settle();
 
-    final b = host.addLink(alice, local: bob);
+    final b = host.addLink(alice, local: bob, options: const Ax25LinkOptions(t2: Duration.zero));
     b.postEvent(
       SdlEvent.frame(
         Ax25Event.sabmReceived,
@@ -133,7 +137,7 @@ void main() {
     b.flowOn();
     await settle(); // RR command
 
-    final rej = host.addLink(alice, local: Callsign('RJ'));
+    final rej = host.addLink(alice, local: Callsign('RJ'), options: const Ax25LinkOptions(t2: Duration.zero));
     rej.postEvent(
       SdlEvent.frame(
         Ax25Event.sabmReceived,
@@ -149,7 +153,7 @@ void main() {
     );
     await settle(); // REJ response
 
-    final srej = host.addLink(alice, local: Callsign('SJ'));
+    final srej = host.addLink(alice, local: Callsign('SJ'), options: const Ax25LinkOptions(t2: Duration.zero));
     srej.postEvent(
       SdlEvent.frame(
         Ax25Event.sabmReceived,
@@ -166,7 +170,11 @@ void main() {
     );
     await settle(); // SREJ response
 
-    final dmLink = host.addLink(alice, local: Callsign('DM'), options: const Ax25LinkOptions(acceptIncoming: false));
+    final dmLink = host.addLink(
+      alice,
+      local: Callsign('DM'),
+      options: const Ax25LinkOptions(acceptIncoming: false, t2: Duration.zero),
+    );
     dmLink.postEvent(
       SdlEvent.frame(
         Ax25Event.sabmReceived,

@@ -10,6 +10,7 @@ import '../xid.dart';
 import 'context.dart';
 import 'event.dart';
 import 'frame_classifier.dart';
+import 'link_tuner.dart';
 import 'management_data_link.dart';
 import 'quirks.dart';
 import 'sdl_driver.dart';
@@ -92,6 +93,11 @@ final class Ax25Host {
     final link = Ax25Link._(this, localCall, remote, options);
     _links[key] = link;
     _activeLinks.add(link);
+    for (final state in modem.snapshot()) {
+      if (!state.address.isEveryone && state.address.key == link._remoteAddressKey) {
+        link._onLinkState(state);
+      }
+    }
     return link;
   }
 
@@ -139,6 +145,12 @@ final class Ax25Host {
         final outstanding = _outstanding.remove(event.tag);
         if (outstanding == null) return;
         outstanding.link._onTransmitted(event.tag, event);
+        final remoteKey = outstanding.link._remoteAddressKey;
+        for (final link in List<Ax25Link>.of(_activeLinks)) {
+          if (!identical(link, outstanding.link) && link._remoteAddressKey == remoteKey) {
+            link._onPeerTransmitted(event);
+          }
+        }
       case DroppedEvent():
         final outstanding = _outstanding.remove(event.tag);
         if (outstanding == null) return;
@@ -159,6 +171,9 @@ final class Ax25Host {
       case BurstFinishedEvent():
         if (!modem.capabilities.receivingBracket) return;
         _forEachMatchingFrom(event.from, (link) => link._onBracketEnd());
+        for (final link in List<Ax25Link>.of(_activeLinks)) {
+          link._flushAckOnBurstFinished();
+        }
       case ChannelBusyEvent():
         if (!modem.capabilities.channelBusy) return;
         if (event.busy && !_channelBusy) {
@@ -225,7 +240,10 @@ final class Ax25Host {
         remote,
         const Ax25LinkOptions(acceptIncoming: false),
       );
-      link = transient;
+      final frame = transient.context.isExtended ? (extended ?? normal!) : (normal ?? extended!);
+      transient._onInboundFrame(frame);
+      transient.dispose();
+      return;
     }
     final frame = link.context.isExtended ? (extended ?? normal!) : (normal ?? extended!);
     link._onInboundFrame(frame);
@@ -268,6 +286,7 @@ final class Ax25Link implements LinkTimerScheduler {
     context.acceptIncoming = options.acceptIncoming;
     context.n1 = options.n1;
     context.n2 = options.n2;
+    _plainLink = !_host.modem.capabilities.adaptive;
     context.k = options.k;
     context.halfDuplex = options.halfDuplex;
     context.t2Ms = options.t2.inMilliseconds;
@@ -298,7 +317,7 @@ final class Ax25Link implements LinkTimerScheduler {
       emitUpward: _onUpwardSignal,
       emitMdlSignal: _onMdlSignal,
       onMdlNegotiateRequest: () => _mdl.negotiate(),
-      onLmSeizeRequest: () => true,
+      onLmSeizeRequest: _scheduleLmSeizeRequest,
       onDispatchFinished: _onDispatchFinished,
       onIdle: _onDriverIdle,
       canSendIFrame: () => _inFlightTag == null || _disposed,
@@ -314,6 +333,8 @@ final class Ax25Link implements LinkTimerScheduler {
       autoDrainIFrameQueue: true,
       t3: options.t3,
       tm201: options.tm201,
+      freezeT1V: _plainLink,
+      initialT2Ms: options.t2.inMilliseconds,
     );
   }
 
@@ -336,12 +357,12 @@ final class Ax25Link implements LinkTimerScheduler {
   int? _lastSentTag;
   int? _inFlightTag;
   _PendingT1? _pendingT1;
-  Duration? _lastT1Seed;
+  Duration? _perBurstT1;
   int _bracketHoldCount = 0;
+  bool _plainLink = false;
   bool _disposed = false;
 
   String get state => _driver.state;
-  Ax25SessionContext get contextOrNull => context;
   Stream<DataLinkSignal> get signals => _signals.stream;
   Stream<MdlSignal> get mdlSignals => _mdlSignals.stream;
   bool get isNegotiatingXid => _mdl.isNegotiating;
@@ -389,6 +410,7 @@ final class Ax25Link implements LinkTimerScheduler {
     if (_disposed) return;
     _disposed = true;
     _inner.cancel('T1');
+    _inner.cancel('T2');
     _inner.cancel('T3');
     _inner.cancel('TM201');
     _signals.close();
@@ -426,9 +448,13 @@ final class Ax25Link implements LinkTimerScheduler {
   }
 
   void _onUpwardSignal(DataLinkSignal signal) {
-    if (signal.type == DataLinkSignalType.errorIndication && signal.code == 'C_D') {
-      // The table uses C_D for an unexpected UA in Disconnected; keep the
-      // signal intact for callers and tests.
+    if (signal.type == DataLinkSignalType.connectConfirm || signal.type == DataLinkSignalType.connectIndication) {
+      // Retune after the connect transition from the newest link state
+      // (packet.net#1009, pdn-soundmodem#1056).
+      _applyTuning(context.linkState);
+    } else if (signal.type == DataLinkSignalType.disconnectConfirm ||
+        signal.type == DataLinkSignalType.disconnectIndication) {
+      _perBurstT1 = null;
     }
     onSignal?.call(signal);
     if (!_signals.isClosed) _signals.add(signal);
@@ -443,18 +469,37 @@ final class Ax25Link implements LinkTimerScheduler {
     _lastSentTag = null;
   }
 
+  bool _scheduleLmSeizeRequest() {
+    if (context.t2Ms <= 0) return true;
+    if (!isRunning('T2')) {
+      arm('T2', Duration(milliseconds: context.t2Ms.round()), () {
+        if (!_disposed) _driver.postEvent(const SdlEvent(Ax25Event.lmSeizeConfirm));
+      });
+    }
+    return false;
+  }
+
+  void _flushAckOnBurstFinished() {
+    if (_disposed || !isRunning('T2')) return;
+    cancel('T2');
+    _driver.postEvent(const SdlEvent(Ax25Event.lmSeizeConfirm));
+  }
+
   void _onTransmitted(int tag, TransmittedEvent event) {
     if (_disposed) return;
-    final seed = _computeT1FromTransmitted(event);
-    _lastT1Seed = seed;
-    context.seededT1 = seed;
+    if (!_plainLink) _applyT1FromBurst(event);
     if (_inFlightTag == tag) _inFlightTag = null;
     final pending = _pendingT1;
     if (pending != null && pending.tag == tag) {
       _pendingT1 = null;
-      _armInnerT1(seed, pending.onExpiry);
+      _armInnerT1(Duration(milliseconds: context.t1vMs.round()), pending.onExpiry);
     }
     _driver.kick();
+  }
+
+  void _onPeerTransmitted(TransmittedEvent event) {
+    if (_disposed || _plainLink) return;
+    _applyT1FromBurst(event);
   }
 
   void _onFrameSent(int tag) {
@@ -470,13 +515,11 @@ final class Ax25Link implements LinkTimerScheduler {
     if (pending.tag == null) {
       _pendingT1 = null;
       _lastSentTag = null;
-      final seed = _lastT1Seed ?? options.t1;
-      _armInnerT1(seed, pending.onExpiry);
+      _armInnerT1(Duration(milliseconds: context.t1vMs.round()), pending.onExpiry);
     } else if (!_host._isOutstanding(pending.tag!)) {
       _pendingT1 = null;
       _lastSentTag = null;
-      final seed = _lastT1Seed ?? options.t1;
-      _armInnerT1(seed, pending.onExpiry);
+      _armInnerT1(Duration(milliseconds: context.t1vMs.round()), pending.onExpiry);
     }
   }
 
@@ -486,8 +529,7 @@ final class Ax25Link implements LinkTimerScheduler {
     final pending = _pendingT1;
     if (pending != null && pending.tag == tag) {
       _pendingT1 = null;
-      final seed = _lastT1Seed ?? options.t1;
-      _armInnerT1(seed, pending.onExpiry);
+      _armInnerT1(Duration(milliseconds: context.t1vMs.round()), pending.onExpiry);
     }
     _driver.kick();
   }
@@ -495,17 +537,50 @@ final class Ax25Link implements LinkTimerScheduler {
   void _onLinkState(LinkStateEvent event) {
     if (_disposed) return;
     context.linkState = event;
-    final seed = _seedFromLinkState(event);
-    if (seed != null) {
-      _lastT1Seed = seed;
-      context.seededT1 = seed;
+    if (event.knowledge == LinkKnowledge.configured) _plainLink = true;
+    _applyTuning(event);
+  }
+
+  void _applyTuning(LinkStateEvent? state) {
+    final modulusClamp = modulusOf(context) - 1;
+    if (_plainLink) {
+      context.k = options.k > modulusClamp ? modulusClamp : options.k;
+      context.t1vMs = options.t1.inMilliseconds.toDouble();
+      context.srtMs = context.t1vMs / 2;
+      return;
     }
-    if (event.burstRoom != null && event.burstRoom! > 0) {
-      final frameBytes = 2 * 7 + (context.isExtended ? 2 : 1) + 1 + context.n1;
-      final fits = event.burstRoom! ~/ frameBytes;
-      final bound = fits < 1 ? 1 : fits;
-      if (context.k > bound) context.k = bound;
+    final tuning = LinkTuner.compute(
+      state == null ? LinkView.firstContact : LinkView.fromLinkState(state),
+    );
+    var timer = tuning.t1v;
+    final perBurst = _perBurstT1;
+    if (perBurst != null && perBurst > timer) timer = perBurst;
+    context.k = tuning.k > modulusClamp ? modulusClamp : tuning.k;
+    context.t1vMs = timer.inMicroseconds / 1000.0;
+    context.srtMs = context.t1vMs / 2;
+  }
+
+  void _applyT1FromBurst(TransmittedEvent event) {
+    final latest = context.linkState;
+    if (latest == null ||
+        !latest.located ||
+        latest.rateBitsPerSecond == null ||
+        latest.rateBitsPerSecond! <= 0 ||
+        latest.recommendedRateBitsPerSecond == null ||
+        latest.recommendedRateBitsPerSecond! <= 0 ||
+        latest.replyWaitUpper == null ||
+        latest.replyWaitUpper! <= Duration.zero) {
+      return;
     }
+    final replyWait = event.replyWaitUpper ?? latest.replyWaitUpper!;
+    if (replyWait <= Duration.zero) return;
+    final t1 = LinkTuner.timer(
+      replyWait.inMicroseconds / 1000000.0,
+      latest.recommendedRateBitsPerSecond!,
+    );
+    _perBurstT1 = t1;
+    context.t1vMs = t1.inMicroseconds / 1000.0;
+    context.srtMs = context.t1vMs / 2;
   }
 
   void _onBracketStart() {
@@ -519,54 +594,7 @@ final class Ax25Link implements LinkTimerScheduler {
     _inner.releaseTimer('T1');
   }
 
-  Duration _ackAirtime(double? rateBitsPerSecond) {
-    if (rateBitsPerSecond == null || !rateBitsPerSecond.isFinite || rateBitsPerSecond <= 0) {
-      return Duration.zero;
-    }
-    final octets = (2 * 7) + (context.isExtended ? 2 : 1) + 1;
-    final micros = (octets * 8 * 1000000 / rateBitsPerSecond).round();
-    return Duration(microseconds: micros);
-  }
-
-  Duration _computeT1FromTransmitted(TransmittedEvent event) {
-    if (event.replyWaitUpper != null) {
-      return event.replyWaitUpper! + _ackAirtime(event.rateBitsPerSecond);
-    }
-    final ls = context.linkState;
-    if (ls != null && ls.located && !ls.gone && ls.replyWaitUpper != null) {
-      final rate = ls.recommendedRateBitsPerSecond ?? ls.rateBitsPerSecond ?? event.rateBitsPerSecond;
-      return ls.replyWaitUpper! + _ackAirtime(rate);
-    }
-    if (ls != null &&
-        ls.knowledge != LinkKnowledge.configured &&
-        event.airtime > Duration.zero &&
-        event.rateBitsPerSecond > 0) {
-      final two = event.airtime * 2;
-      final ack = _ackAirtime(event.rateBitsPerSecond);
-      return two > ack ? two : ack;
-    }
-    return options.t1;
-  }
-
-  Duration? _seedFromLinkState(LinkStateEvent event) {
-    if (!event.located || event.gone) return null;
-    final rate = event.recommendedRateBitsPerSecond ?? event.rateBitsPerSecond;
-    if (event.replyWaitUpper != null) {
-      return event.replyWaitUpper! + _ackAirtime(rate);
-    }
-    if (event.knowledge != LinkKnowledge.configured &&
-        event.rateBitsPerSecond != null &&
-        event.rateBitsPerSecond! > 0) {
-      final bytes = context.n1 + 18;
-      final airtime = Duration(microseconds: (bytes * 8 * 1000000 / event.rateBitsPerSecond!).round());
-      final two = airtime * 2;
-      final ack = _ackAirtime(rate);
-      return two > ack ? two + ack : ack + two;
-    }
-    return options.t1;
-  }
-
-  // ─── LinkTimerScheduler ───────────────────────────────────────────
+  // --- LinkTimerScheduler -------------------------------------------
   @override
   void arm(String name, Duration duration, void Function() onExpiry) {
     if (_disposed) return;

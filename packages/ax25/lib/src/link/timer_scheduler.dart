@@ -131,6 +131,7 @@ final class ClockTimerScheduler implements LinkTimerScheduler {
   void suspendAll() {
     _globalSuspends++;
     for (final name in _timers.keys.toList()) {
+      if (name == 'T2') continue;
       _pauseNamed(name);
     }
   }
@@ -141,6 +142,7 @@ final class ClockTimerScheduler implements LinkTimerScheduler {
     _globalSuspends--;
     if (_globalSuspends > 0) return;
     for (final name in _timers.keys.toList()) {
+      if (name == 'T2') continue;
       _resumeNamed(name);
     }
   }
