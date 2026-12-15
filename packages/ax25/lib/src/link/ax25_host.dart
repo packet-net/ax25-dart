@@ -242,9 +242,10 @@ final class Ax25Host {
         _openBracket(event);
       case BurstFinishedEvent():
         if (!modem.capabilities.receivingBracket) return;
-        _closeBracket(event.from);
-        for (final link in List<Ax25Link>.of(_activeLinks)) {
-          link._flushAckOnBurstFinished();
+        if (_closeBracket(event.from)) {
+          for (final link in List<Ax25Link>.of(_activeLinks)) {
+            link._flushAckOnBurstFinished();
+          }
         }
       case ChannelBusyEvent():
         if (!modem.capabilities.channelBusy) return;
@@ -276,20 +277,22 @@ final class Ax25Host {
     _applyBusyToLinks();
   }
 
-  void _closeBracket(LinkAddress? from) {
+  bool _closeBracket(LinkAddress? from) {
     // The station contract is exactly one BurstFinished per Receiving, in
     // order per sender (M0LTE.OfdmFm StationEvents.cs). Bound-dropped slots are
     // deliberately left in place so a late close consumes its own stale slot
     // and is ignored by sequence, instead of closing a newer bracket early
-    // (OfdmFmAx25Transport.cs:410-418 at fa5e5ac).
+    // (OfdmFmAx25Transport.cs:410-418 at fa5e5ac). Only a real close returns
+    // true; an unmatched or stale close must not flush T2.
     final index = _openBrackets.indexWhere((bracket) => bracket.from == from);
-    if (index < 0) return;
+    if (index < 0) return false;
     final bracket = _openBrackets.removeAt(index);
-    if (bracket.seq <= _droppedBracketThrough) return;
+    if (bracket.seq <= _droppedBracketThrough) return false;
     if (_brackets > 0) _brackets--;
     if (_brackets == 0) _bracketDeadline = null;
     _syncBracketBound();
     _applyBusyToLinks();
+    return true;
   }
 
   void _syncBracketBound() {
@@ -493,6 +496,8 @@ final class Ax25Link implements LinkTimerScheduler {
 
   int? _lastSentTag;
   _PendingT1? _pendingT1;
+  int? _t1TransmitTag;
+  void Function()? _t1TransmitOnExpiry;
   Duration? _perBurstT1;
   bool _plainLink = false;
   bool _disposed = false;
@@ -657,6 +662,12 @@ final class Ax25Link implements LinkTimerScheduler {
       _pendingT1 = null;
       _applyHolds();
       _armInnerT1(Duration(milliseconds: context.t1vMs.round()), pending.onExpiry);
+    } else if (_t1TransmitTag == tag && _t1TransmitOnExpiry != null && _inner.isRunning('T1')) {
+      // The ceiling armed T1 while this frame was still in flight. Restart
+      // from TX-complete + T1V, as packet.net's RestartT1OnTxComplete does.
+      final onExpiry = _t1TransmitOnExpiry!;
+      _applyHolds();
+      _armInnerT1(Duration(milliseconds: context.t1vMs.round()), onExpiry);
     }
     _driver.kick();
   }
@@ -691,6 +702,10 @@ final class Ax25Link implements LinkTimerScheduler {
       _pendingT1 = null;
       _applyHolds();
       _armInnerT1(Duration(milliseconds: context.t1vMs.round()), pending.onExpiry);
+    } else if (_t1TransmitTag == tag && _t1TransmitOnExpiry != null && _inner.isRunning('T1')) {
+      final onExpiry = _t1TransmitOnExpiry!;
+      _applyHolds();
+      _armInnerT1(Duration(milliseconds: context.t1vMs.round()), onExpiry);
     }
     _driver.kick();
   }
@@ -788,7 +803,7 @@ final class Ax25Link implements LinkTimerScheduler {
       // A frame in flight held T1; when the ceiling passes, arm T1 now.
       _pendingT1 = null;
       _applyHolds();
-      _armInnerT1(Duration(milliseconds: context.t1vMs.round()), pending.onExpiry);
+      _armInnerT1(Duration(milliseconds: context.t1vMs.round()), pending.onExpiry, forTag: pending.tag);
     }
   }
 
@@ -824,21 +839,42 @@ final class Ax25Link implements LinkTimerScheduler {
     if (name == 'T1') {
       final tag = _lastSentTag;
       _inner.cancel('T1');
+      _t1TransmitTag = null;
+      _t1TransmitOnExpiry = null;
       _pendingT1 = _PendingT1(tag, onExpiry);
       _applyHolds();
+      if (_pendingT1 != null && _holdOverridden) {
+        // Once a hold episode is overridden T1 runs unheld; do not wait for
+        // Transmitted/Dropped to start it.
+        final pending = _pendingT1!;
+        _pendingT1 = null;
+        _applyHolds();
+        _armInnerT1(duration, pending.onExpiry, forTag: pending.tag);
+      }
       return;
     }
     _inner.arm(name, duration, onExpiry);
   }
 
-  void _armInnerT1(Duration duration, void Function() onExpiry) {
-    _inner.arm('T1', duration, onExpiry);
+  void _armInnerT1(Duration duration, void Function() onExpiry, {int? forTag}) {
+    final track = forTag != null && _host._isOutstanding(forTag);
+    _t1TransmitTag = track ? forTag : null;
+    _t1TransmitOnExpiry = track ? onExpiry : null;
+    _inner.arm('T1', duration, () {
+      if (track && identical(_t1TransmitOnExpiry, onExpiry)) {
+        _t1TransmitTag = null;
+        _t1TransmitOnExpiry = null;
+      }
+      onExpiry();
+    });
   }
 
   @override
   void cancel(String name) {
     if (name == 'T1') {
       _pendingT1 = null;
+      _t1TransmitTag = null;
+      _t1TransmitOnExpiry = null;
       _inner.cancel('T1');
       _applyHolds();
       return;

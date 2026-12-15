@@ -107,7 +107,11 @@ exhaustively over them.
   path to T1 (or TM201 for XID). While a frame is in flight (waiting for
   `Transmitted` or `Dropped`) T1 is held under the same `4 * T1V` hold
   ceiling as a busy channel; when the ceiling passes, T1 is armed, so a
-  modem that never reports the frame cannot freeze the link's timers.
+  modem that never reports the frame cannot freeze the link's timers. Once a
+  hold episode has been overridden, a new T1 is armed at once and runs
+  unheld, so a busy level stuck forever still reaches N2. If the ceiling
+  armed T1 for a frame still in flight, a later `Transmitted` re-arms T1 for
+  a full T1V from TX-complete.
 - `LinkTuner` is a port of packet-net/pdn-soundmodem's
   `OfdmFmStation/LinkTuner.cs` at commit
   `fa5e5ac748a0b25c5f32ff94960c2635472d5623`, with `ReplyWait.PeerDecodeFactor`
@@ -145,10 +149,12 @@ exhaustively over them.
   late close consumes the stale entry (ignored by sequence) rather than
   closing a newer bracket early; the next close matches the newer bracket.
   T2 is never held or paused by a busy hold, a bracket or `suspendAll`, and
-  still fires while the channel is busy. When `BurstFinishedEvent` arrives,
+  still fires while the channel is busy. When a real bracket close arrives,
   any running T2 is cancelled and `LM_SEIZE_confirm` is posted for every link
   so the acknowledgement goes at once; this matches packet.net's
-  `OnAdvisorBurstFinished`.
+  `OnAdvisorBurstFinished`. An unmatched or stale `BurstFinishedEvent` returns
+  without flushing T2, matching C# `OfdmFmAx25Transport.OnBurstFinished`'s
+  early returns.
 - The I-frame queue is a FIFO for new data. Old retransmissions re-enter at
   the head in their own order (after any old entries already queued and ahead
   of fresh data), and a fresh frame pushed back after popping (peer busy or
