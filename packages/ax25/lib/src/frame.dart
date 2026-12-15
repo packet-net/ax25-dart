@@ -138,9 +138,14 @@ sealed class Ax25Frame {
       (!destination.commandResponseBit && !source.commandResponseBit) ||
       (destination.commandResponseBit && source.commandResponseBit);
 
+  /// True if this frame type is expedited on the adaptive modem link:
+  /// RR, RNR, REJ, SREJ, UA or DM regardless of the command/response bit.
+  /// Matches pdn-soundmodem `Kiss/Ax25Header.cs` `IsExpedited`.
+  bool get isExpedited => _expeditedResponseTypes.contains(type);
+
   /// True if this is a response frame the link layer should expedite:
   /// RR, RNR, REJ, SREJ, UA or DM carrying response C bits.
-  bool get isExpeditedResponse => isResponse && _expeditedResponseTypes.contains(type);
+  bool get isExpeditedResponse => isResponse && isExpedited;
 
   /// The next station the frame is for: the destination, or the first
   /// digipeater whose has-been-repeated H bit is clear (section 3.12.5).

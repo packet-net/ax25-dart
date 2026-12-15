@@ -9,6 +9,22 @@ void main() {
     expect(frame.nextHop, Callsign('G9TNT', 1));
   });
 
+  test('nextHop selects the first unrepeated digipeater when a later one is also clear', () {
+    final frame = Ax25Frame.ui(
+      destination: Callsign('M0LTE'),
+      source: Callsign('G7XYZ'),
+      digipeaters: <Callsign>[
+        Callsign('DIGI1', 1),
+        Callsign('DIGI2', 2),
+        Callsign('DIGI3', 3),
+      ],
+    );
+    expect(frame.nextHop, Callsign('DIGI1', 1));
+    final bytes = frame.toBytes();
+    bytes[20] |= 0x80;
+    expect(decodeFrame(bytes).nextHop, Callsign('DIGI2', 2));
+  });
+
   test('nextHop skips digipeaters whose H bit is already set', () {
     final wire = <int>[
       ...addressSlot('M0LTE', 0, bit7: true, extension: false),
