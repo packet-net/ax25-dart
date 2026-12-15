@@ -1,6 +1,6 @@
 # ax25_ble
 
-Bluetooth LE byte links for KISS modems on Android and iOS. Both links implement `ByteLink` from `package:modem_host/modem_host.dart`, so a `KissModem` runs over them unchanged. This is a separate Flutter package outside the root Dart pub workspace, with its own `pubspec.yaml`, `analysis_options.yaml` and CI job.
+Bluetooth LE byte links for KISS modems on Android and iOS. The `modem_host` host interface is modem-neutral and replaces KISS; `KissModem` is the backwards-compatibility shim behind it and the only backend for now. Both links implement `ByteLink` from `package:modem_host/modem_host.dart`, so a `KissModem` runs over them unchanged. This is a separate Flutter package outside the root Dart pub workspace, with its own `pubspec.yaml`, `analysis_options.yaml` and CI job.
 
 ## Links
 

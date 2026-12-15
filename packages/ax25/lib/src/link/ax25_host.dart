@@ -11,7 +11,7 @@ import '../xid.dart';
 import 'context.dart';
 import 'event.dart';
 import 'frame_classifier.dart';
-import 'link_tuner.dart';
+import 'link_tuning.dart';
 import 'management_data_link.dart';
 import 'quirks.dart';
 import 'sdl_driver.dart';
@@ -34,9 +34,11 @@ final class Ax25LinkOptions {
     this.acceptIncoming = true,
     this.segmenterReassembler = false,
     this.quirks = Ax25SessionQuirks.defaults,
+    this.tuningPolicy,
   });
 
-  /// Configured default T1, used when no modem advice supplies a seed.
+  /// Configured T1 and the initial SRT/T1V seed when no tuning policy is
+  /// selected.
   final Duration t1;
   final Duration t2;
   final Duration t3;
@@ -49,7 +51,14 @@ final class Ax25LinkOptions {
   final bool segmenterReassembler;
   final Ax25SessionQuirks quirks;
 
+  /// Optional link tuning policy. Null (the default) leaves the configured K
+  /// and T1 alone and lets the tables' SRT smoothing and backoff run.
+  final LinkTuningPolicy? tuningPolicy;
+
   /// Returns a copy with the named fields replaced.
+  ///
+  /// A non-null [tuningPolicy] replaces the policy; [clearTuningPolicy] set
+  /// to true removes it.
   Ax25LinkOptions copyWith({
     Duration? t1,
     Duration? t2,
@@ -62,6 +71,8 @@ final class Ax25LinkOptions {
     bool? acceptIncoming,
     bool? segmenterReassembler,
     Ax25SessionQuirks? quirks,
+    LinkTuningPolicy? tuningPolicy,
+    bool clearTuningPolicy = false,
   }) =>
       Ax25LinkOptions(
         t1: t1 ?? this.t1,
@@ -75,6 +86,7 @@ final class Ax25LinkOptions {
         acceptIncoming: acceptIncoming ?? this.acceptIncoming,
         segmenterReassembler: segmenterReassembler ?? this.segmenterReassembler,
         quirks: quirks ?? this.quirks,
+        tuningPolicy: clearTuningPolicy ? null : (tuningPolicy ?? this.tuningPolicy),
       );
 }
 
@@ -109,9 +121,10 @@ final class Ax25Host {
     );
   }
 
-  /// OfdmFmAx25Transport.DecodeLimit: how long after a burst's stated end the
-  /// stack gives the burst to decode and deliver its frames before dropping
-  /// the receive bracket.
+  /// Host-interface receive bracket bound: how long after a burst's stated
+  /// end the host gives the burst to decode and deliver its frames before
+  /// dropping the receive bracket. Ported from packet.net's
+  /// OfdmFmAx25Transport.DecodeLimit.
   static const Duration decodeLimit = Duration(seconds: 15);
 
   final Modem modem;
@@ -145,8 +158,8 @@ final class Ax25Host {
   bool _channelBusy = false;
   bool _disposed = false;
 
-  // Receive brackets and their DecodeLimit bound, ported from
-  // OfdmFmAx25Transport's bracket tracking.
+  // Host-interface receive brackets and their 15 s bound, ported from
+  // packet.net's OfdmFmAx25Transport bracket tracking.
   final List<_OpenBracket> _openBrackets = <_OpenBracket>[];
   int _brackets = 0;
   int _nextBracketSeq = 0;
@@ -213,10 +226,10 @@ final class Ax25Host {
   void _sendFrameForLink(Ax25Link link, Ax25Frame frame) {
     if (_disposed) return;
     final bytes = frame.toBytes();
-    // pdn-soundmodem OfdmFmAx25Transport.cs:589-660 (Submit) at fa5e5ac:
-    // suppress a second copy of a frame whose first copy is still outstanding,
-    // attaching it to the original completion rather than handing it to the
-    // modem again.
+    // Host-interface duplicate-copy suppression (pdn-soundmodem
+    // OfdmFmAx25Transport.cs:589-660, Submit, at fa5e5ac): suppress a second
+    // copy of a frame whose first copy is still outstanding, attaching it to
+    // the original completion rather than handing it to the modem again.
     final key = base64Encode(bytes);
     final original = _outstandingByFrame[key];
     if (original != null) {
@@ -230,14 +243,14 @@ final class Ax25Host {
     final to = LinkAddress.fromAscii(frame.nextHop.toString());
     final from = LinkAddress.fromAscii(frame.source.callsign.toString());
     var priority = frame.isExpedited ? SendPriority.expedited : SendPriority.ordinary;
-    // pdn-soundmodem OfdmFmFramePort.cs:152-164 at fa5e5ac: an
-    // acknowledgement goes first only when nothing ordinary is ahead of it
-    // for the same station.
+    // Host-interface response downgrade (pdn-soundmodem OfdmFmFramePort.cs:
+    // 152-164 at fa5e5ac): an expedited response goes ordinary while any
+    // ordinary frame to the same station is still outstanding.
     if (priority == SendPriority.expedited && (_ordinaryAhead[to] ?? 0) > 0) {
       priority = SendPriority.ordinary;
     }
-    // Registered before modem.send, as OfdmFmFramePort does, so a synchronous
-    // DroppedEvent for this tag is not lost.
+    // Registered before modem.send, so a synchronous DroppedEvent for this
+    // tag is not lost.
     final entry = _OutstandingSend(link, frame, tag, key);
     _outstanding[tag] = entry;
     _outstandingByFrame[key] = entry;
@@ -332,11 +345,11 @@ final class Ax25Host {
   }
 
   bool _closeBracket(LinkAddress? from) {
-    // The station contract is exactly one BurstFinished per Receiving, in
-    // order per sender (M0LTE.OfdmFm StationEvents.cs). Bound-dropped slots are
-    // deliberately left in place so a late close consumes its own stale slot
-    // and is ignored by sequence, instead of closing a newer bracket early
-    // (OfdmFmAx25Transport.cs:410-418 at fa5e5ac). Only a real close returns
+    // The host-interface contract is exactly one BurstFinished per Receiving,
+    // in order per sender. Bound-dropped slots are deliberately left in place
+    // so a late close consumes its own stale slot and is ignored by sequence,
+    // instead of closing a newer bracket early (pdn-soundmodem
+    // OfdmFmAx25Transport.cs:410-418 at fa5e5ac). Only a real close returns
     // true; an unmatched or stale close must not flush T2.
     final index = _openBrackets.indexWhere((bracket) => bracket.from == from);
     if (index < 0) return false;
@@ -473,7 +486,7 @@ final class Ax25Link implements LinkTimerScheduler {
     context.acceptIncoming = options.acceptIncoming;
     context.n1 = options.n1;
     context.n2 = options.n2;
-    _plainLink = !_host.modem.capabilities.adaptive;
+    _tuning = options.tuningPolicy?.newLink();
     context.k = options.k;
     context.halfDuplex = options.halfDuplex;
     context.t2Ms = options.t2.inMilliseconds;
@@ -481,6 +494,7 @@ final class Ax25Link implements LinkTimerScheduler {
     context.t1vMs = options.t1.inMilliseconds.toDouble();
     context.segmenterReassemblerEnabled = options.segmenterReassembler;
     context.rejectMode = RejectMode.implicit;
+    final initialTuning = _tuning?.initial();
 
     final mdlHooks = SdlHooks(
       sendFrame: (frame) => _host._sendFrameForLink(this, frame),
@@ -500,9 +514,9 @@ final class Ax25Link implements LinkTimerScheduler {
       tm201: options.tm201,
     );
 
-    if (!_plainLink) _applyTuning(null);
+    if (initialTuning != null) _applyTuning(initialTuning);
 
-    final defaultSrtMs = _plainLink ? options.t1.inMilliseconds / 2.0 : LinkTuner.firstContactT1.inMilliseconds / 2.0;
+    final defaultSrtMs = (initialTuning?.t1 ?? options.t1).inMilliseconds / 2.0;
     final hooks = SdlHooks(
       sendFrame: (frame) => _host._sendFrameForLink(this, frame),
       emitUpward: _onUpwardSignal,
@@ -553,8 +567,7 @@ final class Ax25Link implements LinkTimerScheduler {
   _PendingT1? _pendingT1;
   int? _t1TransmitTag;
   void Function()? _t1TransmitOnExpiry;
-  Duration? _perBurstT1;
-  bool _plainLink = false;
+  LinkTuningPolicy? _tuning;
   bool _disposed = false;
   bool _pendingConnectRetune = false;
 
@@ -667,7 +680,7 @@ final class Ax25Link implements LinkTimerScheduler {
       _pendingConnectRetune = true;
     } else if (signal.type == DataLinkSignalType.disconnectConfirm ||
         signal.type == DataLinkSignalType.disconnectIndication) {
-      _perBurstT1 = null;
+      _tuning?.onDisconnected();
       _pendingConnectRetune = false;
     }
     onSignal?.call(signal);
@@ -687,8 +700,9 @@ final class Ax25Link implements LinkTimerScheduler {
     _lastSentTag = null;
     if (_pendingConnectRetune) {
       _pendingConnectRetune = false;
-      if (!_disposed && state == 'Connected') {
-        _applyTuning(context.linkState);
+      if (!_disposed && state == 'Connected' && _tuning != null) {
+        final latest = context.linkState;
+        _applyTuning(latest == null ? _tuning!.initial() : _tuning!.onLinkState(latest));
       }
     }
   }
@@ -711,7 +725,11 @@ final class Ax25Link implements LinkTimerScheduler {
 
   void _onTransmitted(int tag, TransmittedEvent event) {
     if (_disposed) return;
-    if (!_plainLink) _applyT1FromBurst(event);
+    // A tuning policy gets burst timing advice only when Transmitted reports
+    // the burst leaving the transmitter, not an approximate transport write.
+    if (_exactTransmitted && _tuning != null) {
+      _applyTuning(_tuning!.onTransmitted(event, context.linkState));
+    }
     final pending = _pendingT1;
     if (pending != null && pending.tag == tag) {
       _pendingT1 = null;
@@ -728,8 +746,8 @@ final class Ax25Link implements LinkTimerScheduler {
   }
 
   void _onPeerTransmitted(TransmittedEvent event) {
-    if (_disposed || _plainLink) return;
-    _applyT1FromBurst(event);
+    if (_disposed || !_exactTransmitted || _tuning == null) return;
+    _applyTuning(_tuning!.onTransmitted(event, context.linkState));
   }
 
   void _onFrameSent(int tag) {
@@ -765,12 +783,16 @@ final class Ax25Link implements LinkTimerScheduler {
     _driver.kick();
   }
 
+  bool get _exactTransmitted => _host.modem.capabilities.exactTransmitted;
+
   void _onLinkState(LinkStateEvent event) {
     if (_disposed) return;
     context.linkState = event;
     if (event.knowledge == LinkKnowledge.configured) {
-      if (!_plainLink) {
-        _plainLink = true;
+      // A configured link state describes a fixed link. A tuning policy does
+      // not apply to it; restore the configured K and T1 once.
+      if (_tuning != null) {
+        _tuning = null;
         final modulusClamp = modulusOf(context) - 1;
         context.k = options.k > modulusClamp ? modulusClamp : options.k;
         context.t1vMs = options.t1.inMilliseconds.toDouble();
@@ -778,44 +800,19 @@ final class Ax25Link implements LinkTimerScheduler {
       }
       return;
     }
-    if (!_plainLink) _applyTuning(event);
+    if (_tuning != null) _applyTuning(_tuning!.onLinkState(event));
   }
 
-  void _applyTuning(LinkStateEvent? state) {
-    if (_plainLink) return;
-    final modulusClamp = modulusOf(context) - 1;
-    final tuning = LinkTuner.compute(
-      state == null ? LinkView.firstContact : LinkView.fromLinkState(state),
-    );
-    var timer = tuning.t1v;
-    final perBurst = _perBurstT1;
-    if (perBurst != null && perBurst > timer) timer = perBurst;
-    context.k = tuning.k > modulusClamp ? modulusClamp : tuning.k;
-    context.t1vMs = timer.inMicroseconds / 1000.0;
-    context.srtMs = context.t1vMs / 2;
-  }
-
-  void _applyT1FromBurst(TransmittedEvent event) {
-    final latest = context.linkState;
-    if (latest == null ||
-        !latest.located ||
-        latest.rateBitsPerSecond == null ||
-        latest.rateBitsPerSecond! <= 0 ||
-        latest.recommendedRateBitsPerSecond == null ||
-        latest.recommendedRateBitsPerSecond! <= 0 ||
-        latest.replyWaitUpper == null ||
-        latest.replyWaitUpper! <= Duration.zero) {
-      return;
+  void _applyTuning(LinkTuning? update) {
+    if (update == null) return;
+    if (update.k != null) {
+      final modulusClamp = modulusOf(context) - 1;
+      context.k = update.k! > modulusClamp ? modulusClamp : update.k!;
     }
-    final replyWait = event.replyWaitUpper ?? latest.replyWaitUpper!;
-    if (replyWait <= Duration.zero) return;
-    final t1 = LinkTuner.timer(
-      replyWait.inMicroseconds / 1000000.0,
-      latest.recommendedRateBitsPerSecond!,
-    );
-    _perBurstT1 = t1;
-    context.t1vMs = t1.inMicroseconds / 1000.0;
-    context.srtMs = context.t1vMs / 2;
+    if (update.t1 != null) {
+      context.t1vMs = update.t1!.inMicroseconds / 1000.0;
+      context.srtMs = context.t1vMs / 2;
+    }
   }
 
   // --- LinkHolds ----------------------------------------------------

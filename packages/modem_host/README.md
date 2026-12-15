@@ -1,8 +1,8 @@
 # modem_host
 
-The host interface between a packet host and a modem, as a Dart API, plus an in-memory fake modem for host tests.
+The modem-neutral host interface between a packet host and a modem, as a Dart API, plus an in-memory fake modem for host tests.
 
-The interface follows packet-net/pdn-soundmodem `docs/dev/ofdm-fm/host-interface.md` and the C# `Station` API in M0LTE/M0LTE.OfdmFm. It is pure Dart and works on the web. It knows nothing about AX.25.
+The host interface replaces KISS. KISS sits behind it as a backwards-compatibility shim (`KissModem`) and is the only real backend for now; other modems will implement the host interface directly. The design currently lives at packet-net/pdn-soundmodem `docs/dev/ofdm-fm/host-interface.md` and follows the C# `Station` API; when packet.net moves the interface to a modem-neutral package, this package will track it. It is pure Dart and works on the web. It knows nothing about AX.25.
 
 ## Layout
 
@@ -11,7 +11,7 @@ The interface follows packet-net/pdn-soundmodem `docs/dev/ofdm-fm/host-interface
 
 ## The interface
 
-`Modem` is the abstract class. A host subscribes to `events`, calls `setIdentity` once at start, and then uses `send`, `cancelTag`, `cancelAddress`, `snapshot` and `close`.
+The interface is modem-neutral: nothing in it belongs to one modulation or modem family. `Modem` is the abstract class. A host subscribes to `events`, calls `setIdentity` once at start, and then uses `send`, `cancelTag`, `cancelAddress`, `snapshot` and `close`.
 
 Requests:
 
@@ -80,7 +80,7 @@ Every constructor field is optional and defaults to false, so adding a field lat
 
 ## KISS shim
 
-`KissModem` implements the reduced host interface over a KISS TNC on any `ByteLink` (a stream in, a write out, a close and a `closed` future that completes once). The byte link abstraction is in `package:modem_host/modem_host.dart`; TCP, serial and Bluetooth plug in by implementing `ByteLink`.
+`KissModem` is the backwards-compatibility shim behind the host interface and the only backend for now. It implements the reduced host interface over a KISS TNC on any `ByteLink` (a stream in, a write out, a close and a `closed` future that completes once). The byte link abstraction is in `package:modem_host/modem_host.dart`; TCP, serial and Bluetooth plug in by implementing `ByteLink`.
 
 `KissCodec` encodes KISS frames and `KissDecoder` decodes a byte stream:
 
