@@ -44,6 +44,7 @@ class FakeBlePeripheral implements BlePeripheral {
     this.discoverError,
     this.discoverHook,
     this.writeHook,
+    this.notificationCancelHook,
   }) : services = services ?? const <BleGattService>[];
 
   @override
@@ -55,6 +56,7 @@ class FakeBlePeripheral implements BlePeripheral {
   Object? discoverError;
   FutureOr<void> Function(FakeBlePeripheral peripheral)? discoverHook;
   FakeWriteHook? writeHook;
+  FutureOr<void> Function(FakeBlePeripheral peripheral, String characteristicUuid)? notificationCancelHook;
 
   final List<FakeWrite> writes = <FakeWrite>[];
   final List<String> subscribed = <String>[];
@@ -129,7 +131,12 @@ class FakeBlePeripheral implements BlePeripheral {
     }
     subscribed.add(characteristicUuid);
     lifecycle.add('subscribe:$characteristicUuid');
-    return _controllerFor(serviceUuid, characteristicUuid).stream;
+    final stream = _controllerFor(serviceUuid, characteristicUuid).stream;
+    final hook = notificationCancelHook;
+    if (hook == null) {
+      return stream;
+    }
+    return _CancelHookStream<Uint8List>(stream, () => hook(this, characteristicUuid));
   }
 
   @override
@@ -247,6 +254,67 @@ class FakeBlePeripheral implements BlePeripheral {
       _failHeldWrites(StateError('The BLE link was lost.'));
     }
   }
+}
+
+class _CancelHookStream<T> extends Stream<T> {
+  _CancelHookStream(this._source, this._onCancel);
+
+  final Stream<T> _source;
+  final FutureOr<void> Function() _onCancel;
+
+  @override
+  StreamSubscription<T> listen(
+    void Function(T)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) {
+    final inner = _source.listen(
+      onData,
+      onError: onError,
+      onDone: onDone,
+      cancelOnError: cancelOnError,
+    );
+    return _CancelHookSubscription<T>(inner, _onCancel);
+  }
+}
+
+class _CancelHookSubscription<T> implements StreamSubscription<T> {
+  _CancelHookSubscription(this._inner, this._onCancel);
+
+  final StreamSubscription<T> _inner;
+  final FutureOr<void> Function() _onCancel;
+  bool _cancelled = false;
+
+  @override
+  Future<void> cancel() async {
+    if (!_cancelled) {
+      _cancelled = true;
+      await _onCancel();
+    }
+    return _inner.cancel();
+  }
+
+  @override
+  void onData(void Function(T data)? handleData) => _inner.onData(handleData);
+
+  @override
+  void onError(Function? handleError) => _inner.onError(handleError);
+
+  @override
+  void onDone(void Function()? handleDone) => _inner.onDone(handleDone);
+
+  @override
+  void pause([Future<void>? resumeSignal]) => _inner.pause(resumeSignal);
+
+  @override
+  void resume() => _inner.resume();
+
+  @override
+  bool get isPaused => _inner.isPaused;
+
+  @override
+  Future<E> asFuture<E>([E? futureValue]) => _inner.asFuture(futureValue);
 }
 
 class FakeBleCentral implements BleBackend {
