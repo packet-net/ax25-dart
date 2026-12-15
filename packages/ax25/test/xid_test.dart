@@ -1,0 +1,333 @@
+import 'package:ax25/ax25.dart';
+import 'package:test/test.dart';
+
+import 'support.dart';
+
+void main() {
+  group('XID information field', () {
+    test('pins the header and PI constants from section 4.3.3.7 and Figure 4.5', () {
+      expect(xidFormatIdentifier, 0x82);
+      expect(xidGroupIdentifier, 0x80);
+      expect(xidHeaderLength, 4);
+      expect(xidPiClassesOfProcedures, 0x02);
+      expect(xidPiHdlcOptionalFunctions, 0x03);
+      expect(xidPiIFieldLengthTx, 0x05);
+      expect(xidPiIFieldLengthRx, 0x06);
+      expect(xidPiWindowSizeTx, 0x07);
+      expect(xidPiWindowSizeRx, 0x08);
+      expect(xidPiAckTimer, 0x09);
+      expect(xidPiRetries, 0x0a);
+    });
+
+    test('empty parameters encode as FI GI GL=0 and decode back to all absent', () {
+      final encoded = encodeXid(const XidParameters());
+      expect(toHex(encoded), '82 80 00 00');
+      expect(decodeXid(encoded), const XidParameters());
+    });
+
+    test('emits parameters in ascending PI order with GL excluding the header', () {
+      final bytes = encodeXid(
+        const XidParameters(
+          classesOfProcedures: ClassesOfProcedures.halfDuplexDefault,
+          hdlcOptionalFunctions: HdlcOptionalFunctions(),
+          iFieldLengthRxBits: 2048,
+          windowSizeRx: 32,
+          ackTimerMillis: 3000,
+          retries: 10,
+        ),
+      );
+      expect(
+        toHex(bytes),
+        '82 80 00 17 '
+        '02 02 00 21 '
+        '03 03 02 a8 84 '
+        '06 02 08 00 '
+        '08 01 20 '
+        '09 02 0b b8 '
+        '0a 01 0a',
+      );
+      expect(
+          decodeXid(bytes),
+          const XidParameters(
+            classesOfProcedures: ClassesOfProcedures.halfDuplexDefault,
+            hdlcOptionalFunctions: HdlcOptionalFunctions(),
+            iFieldLengthRxBits: 2048,
+            windowSizeRx: 32,
+            ackTimerMillis: 3000,
+            retries: 10,
+          ));
+
+      final onlyWindow = encodeXid(const XidParameters(windowSizeRx: 7));
+      expect(toHex(onlyWindow), '82 80 00 03 08 01 07');
+      final reordered = encodeXid(
+        const XidParameters(
+          retries: 5,
+          windowSizeRx: 4,
+          ackTimerMillis: 3000,
+          classesOfProcedures: ClassesOfProcedures.halfDuplexDefault,
+        ),
+      );
+      final pis = <int>[];
+      var pos = xidHeaderLength;
+      while (pos < reordered.length) {
+        pis.add(reordered[pos]);
+        pos += 2 + reordered[pos + 1];
+      }
+      expect(pis, [0x02, 0x08, 0x09, 0x0a]);
+    });
+
+    test('Classes of Procedures bit layout (Figure 4.5) is high-order octet first', () {
+      final half = encodeXid(const XidParameters(classesOfProcedures: ClassesOfProcedures.halfDuplexDefault));
+      expect(toHex(half), '82 80 00 04 02 02 00 21');
+      final halfField = (half[6] << 8) | half[7];
+      expect(halfField, 0x0021);
+      expect(halfField & 0x01, 1, reason: 'Balanced-ABM bit 0 is always 1');
+      expect(halfField & 0x20, 0x20, reason: 'half duplex bit 5');
+      expect(halfField & 0x40, 0, reason: 'full duplex bit 6 clear');
+
+      final full = encodeXid(
+        const XidParameters(classesOfProcedures: ClassesOfProcedures.fullDuplex),
+      );
+      expect(toHex(full), '82 80 00 04 02 02 00 41');
+      expect(decodeXid(half).classesOfProcedures, ClassesOfProcedures.halfDuplexDefault);
+      expect(decodeXid(full).classesOfProcedures, ClassesOfProcedures.fullDuplex);
+    });
+
+    test('HDLC Optional Functions bit layout (Figure 4.5) is high-order octet first', () {
+      final defaults = encodeXid(
+        const XidParameters(hdlcOptionalFunctions: HdlcOptionalFunctions()),
+      );
+      expect(toHex(defaults), '82 80 00 05 03 03 02 a8 84');
+      final field = (defaults[6] << 16) | (defaults[7] << 8) | defaults[8];
+      expect(field, 0x02a884);
+      expect(field & (1 << 2), 1 << 2, reason: 'SREJ bit 2');
+      expect(field & (1 << 1), 0);
+      expect(field & (1 << 7), 1 << 7, reason: 'extended address bit 7');
+      expect(field & (1 << 10), 0);
+      expect(field & (1 << 11), 1 << 11, reason: 'modulo 128 bit 11');
+      expect(field & (1 << 13), 1 << 13, reason: 'TEST bit 13');
+      expect(field & (1 << 15), 1 << 15, reason: '16-bit FCS bit 15');
+      expect(field & (1 << 17), 1 << 17, reason: 'sync Tx bit 17');
+
+      final other = encodeXid(
+        const XidParameters(
+          hdlcOptionalFunctions: HdlcOptionalFunctions(
+            reject: RejectMode.implicit,
+            modulo128: false,
+            srejMultiframe: true,
+            segmenterReassembler: true,
+          ),
+        ),
+      );
+      expect(toHex(other), '82 80 00 05 03 03 62 a4 82');
+      final otherDecoded = decodeXid(other).hdlcOptionalFunctions!;
+      expect(otherDecoded.reject, RejectMode.implicit);
+      expect(otherDecoded.modulo128, isFalse);
+      expect(otherDecoded.srejMultiframe, isTrue);
+      expect(otherDecoded.segmenterReassembler, isTrue);
+    });
+
+    test('every HDLC Optional Functions combination round-trips', () {
+      for (final reject in RejectMode.values) {
+        for (final modulo128 in [true, false]) {
+          for (final srejMultiframe in [true, false]) {
+            for (final segmenter in [true, false]) {
+              final parameters = XidParameters(
+                hdlcOptionalFunctions: HdlcOptionalFunctions(
+                  reject: reject,
+                  modulo128: modulo128,
+                  srejMultiframe: srejMultiframe,
+                  segmenterReassembler: segmenter,
+                ),
+              );
+              final decoded = decodeXid(encodeXid(parameters));
+              expect(decoded, parameters);
+            }
+          }
+        }
+      }
+    });
+
+    test('numeric and window parameters round-trip at their boundaries', () {
+      for (final n1 in [0, 1, 255, 256, 1024, 2048, 0x010000]) {
+        final decoded = decodeXid(encodeXid(XidParameters(iFieldLengthRxBits: n1)));
+        expect(decoded.iFieldLengthRxBits, n1);
+        expect(decoded.iFieldLengthRxOctets, n1 ~/ 8);
+      }
+      for (final window in [0, 1, 2, 127]) {
+        expect(decodeXid(encodeXid(XidParameters(windowSizeRx: window))).windowSizeRx, window);
+      }
+      for (final timer in [0, 1, 255, 256, 3000, 4096]) {
+        expect(decodeXid(encodeXid(XidParameters(ackTimerMillis: timer))).ackTimerMillis, timer);
+      }
+      for (final retries in [0, 1, 3, 255, 256]) {
+        expect(decodeXid(encodeXid(XidParameters(retries: retries))).retries, retries);
+      }
+
+      expect(toHex(encodeXid(const XidParameters(retries: 0))), '82 80 00 03 0a 01 00');
+      expect(toHex(encodeXid(const XidParameters(retries: 255))), '82 80 00 03 0a 01 ff');
+      expect(toHex(encodeXid(const XidParameters(retries: 256))), '82 80 00 04 0a 02 01 00');
+      expect(toHex(encodeXid(const XidParameters(ackTimerMillis: 4096))), '82 80 00 04 09 02 10 00');
+    });
+
+    test('spec Figure 4.6 parameters encode high-order octet first and round-trip', () {
+      // Figure 4.6's printed PVs are 22 00 for Classes of Procedures and
+      // 82 A8 22 for HDLC Optional Functions, and its ABM bit is off by one
+      // from the Figure 4.5 table. Section 3.8 says "high-order octet first";
+      // this package follows that wording and the Figure 4.5 bit map, giving
+      // 00 21 and 22 A8 82.
+      const parameters = XidParameters(
+        classesOfProcedures: ClassesOfProcedures.halfDuplexDefault,
+        hdlcOptionalFunctions: HdlcOptionalFunctions(
+          reject: RejectMode.implicit,
+          modulo128: true,
+          srejMultiframe: true,
+        ),
+        iFieldLengthRxBits: 1024,
+        windowSizeRx: 2,
+        ackTimerMillis: 4096,
+        retries: 3,
+      );
+      final encoded = encodeXid(parameters);
+      expect(
+        toHex(encoded),
+        '82 80 00 17 '
+        '02 02 00 21 '
+        '03 03 22 a8 82 '
+        '06 02 04 00 '
+        '08 01 02 '
+        '09 02 10 00 '
+        '0a 01 03',
+      );
+      expect(decodeXid(encoded), parameters);
+    });
+
+    test('decodes the real LinBPQ XID information field from the capture', () {
+      final info = hex(
+        '82 80 00 10 02 02 00 21 03 03 22 a4 86 06 02 08 00 08 01 07',
+      );
+      final parameters = decodeXid(info);
+      expect(parameters.classesOfProcedures!.halfDuplex, isTrue);
+      expect(parameters.hdlcOptionalFunctions!.reject, RejectMode.selective);
+      expect(parameters.hdlcOptionalFunctions!.modulo128, isFalse);
+      expect(parameters.hdlcOptionalFunctions!.srejMultiframe, isTrue);
+      expect(parameters.hdlcOptionalFunctions!.segmenterReassembler, isFalse);
+      expect(parameters.iFieldLengthRxBits, 2048);
+      expect(parameters.windowSizeRx, 7);
+      expect(parameters.ackTimerMillis, isNull);
+      expect(parameters.retries, isNull);
+    });
+
+    test('skips unrecognised and ISO-only PI values, and treats PL=0 as absent', () {
+      expect(
+        decodeXid(hex('82 80 00 07 42 02 de ad 08 01 05')).windowSizeRx,
+        5,
+      );
+      expect(
+        decodeXid(hex('82 80 00 0a 05 02 08 00 07 01 10 08 01 05')).windowSizeRx,
+        5,
+      );
+      expect(decodeXid(hex('82 80 00 02 08 00')).windowSizeRx, isNull);
+    });
+
+    test('rejects malformed XID input with typed errors and no other error', () {
+      for (final short in [
+        <int>[],
+        [0x82],
+        [0x82, 0x80],
+        [0x82, 0x80, 0x00]
+      ]) {
+        expect(
+          () => decodeXid(short),
+          throwsA(isA<Ax25DecodeException>().having((e) => e.error, 'error', Ax25DecodeError.xidHeaderTruncated)),
+        );
+      }
+      expect(
+        () => decodeXid([0x81, 0x80, 0x00, 0x00]),
+        throwsA(
+          isA<Ax25DecodeException>().having((e) => e.error, 'error', Ax25DecodeError.xidBadFormatIdentifier),
+        ),
+      );
+      expect(
+        () => decodeXid([0x82, 0x81, 0x00, 0x00]),
+        throwsA(
+          isA<Ax25DecodeException>().having((e) => e.error, 'error', Ax25DecodeError.xidBadGroupIdentifier),
+        ),
+      );
+      expect(
+        () => decodeXid(hex('82 80 00 08 08 01 05')),
+        throwsA(
+          isA<Ax25DecodeException>().having((e) => e.error, 'error', Ax25DecodeError.xidGroupLengthOverrun),
+        ),
+      );
+      expect(
+        () => decodeXid(hex('82 80 00 04 08 01 05 09')),
+        throwsA(
+          isA<Ax25DecodeException>().having((e) => e.error, 'error', Ax25DecodeError.xidTruncatedParameter),
+        ),
+      );
+      expect(
+        () => decodeXid(hex('82 80 00 03 09 03 10')),
+        throwsA(
+          isA<Ax25DecodeException>().having((e) => e.error, 'error', Ax25DecodeError.xidTruncatedParameter),
+        ),
+      );
+      expect(
+        () => decodeXid([300]),
+        throwsA(isA<Ax25DecodeException>().having((e) => e.error, 'error', Ax25DecodeError.invalidOctet)),
+      );
+
+      final valid = encodeXid(
+        const XidParameters(
+          classesOfProcedures: ClassesOfProcedures.halfDuplexDefault,
+          hdlcOptionalFunctions: HdlcOptionalFunctions(),
+          iFieldLengthRxBits: 2048,
+          windowSizeRx: 32,
+          ackTimerMillis: 3000,
+          retries: 10,
+        ),
+      );
+      for (var cut = 0; cut < valid.length; cut++) {
+        final truncated = valid.sublist(0, cut);
+        expect(
+          () => decodeXid(truncated),
+          throwsA(isA<Ax25DecodeException>()),
+          reason: 'cut $cut of ${valid.length}',
+        );
+      }
+      expect(decodeXid(valid), isA<XidParameters>());
+    });
+
+    test('rejects invalid encode inputs with ArgumentError', () {
+      expect(() => encodeXid(const XidParameters(iFieldLengthRxBits: -1)), throwsArgumentError);
+      expect(() => encodeXid(const XidParameters(ackTimerMillis: -1)), throwsArgumentError);
+      expect(() => encodeXid(const XidParameters(retries: -1)), throwsArgumentError);
+      expect(() => encodeXid(const XidParameters(windowSizeRx: 128)), throwsArgumentError);
+      expect(() => encodeXid(const XidParameters(windowSizeRx: -1)), throwsArgumentError);
+    });
+
+    test('XID info field round-trips through an XID frame', () {
+      final destination = Callsign('M0LTE');
+      final source = Callsign('G7XYZ', 7);
+      final info = encodeXid(const XidParameters(
+        classesOfProcedures: ClassesOfProcedures.halfDuplexDefault,
+        hdlcOptionalFunctions: HdlcOptionalFunctions(),
+        iFieldLengthRxBits: 2048,
+        windowSizeRx: 32,
+        ackTimerMillis: 3000,
+        retries: 10,
+      ));
+      final frame = Ax25Frame.xid(
+        destination: destination,
+        source: source,
+        info: info,
+        isCommand: true,
+        pollFinal: true,
+      );
+      final decodedFrame = decodeFrame(frame.toBytes());
+      expect(decodedFrame.type, Ax25FrameType.xid);
+      expect(decodedFrame.info, info);
+      expect(decodeXid(decodedFrame.info), decodeXid(info));
+    });
+  });
+}
