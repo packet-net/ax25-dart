@@ -81,7 +81,7 @@ void main() {
       }
     });
 
-    test('handles a literal recorded byte stream split across chunks', () {
+    test('handles a literal byte stream split across chunks', () {
       // Literal wire bytes: FEND port0 data payload AA C0 DB 01 FEND, with
       // leading junk and an escape pair split between chunks.
       final decoder = KissDecoder();

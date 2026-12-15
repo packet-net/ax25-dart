@@ -6,8 +6,8 @@ The interface follows packet-net/pdn-soundmodem `docs/dev/ofdm-fm/host-interface
 
 ## Layout
 
-- `package:modem_host/modem_host.dart` is the interface, the value types, the clock and the fake modem. It imports no `dart:io`.
-- A TCP byte link is not part of this package yet; it will sit behind a separate `package:modem_host/tcp.dart` import so the main import stays web-safe.
+- `package:modem_host/modem_host.dart` is the interface, the value types, the clock, the KISS codec and shim, and the fake modem. It imports no `dart:io`.
+- `package:modem_host/tcp.dart` is the TCP byte link. It is the only library in the package that imports `dart:io`; the main import never touches it, so web builds are unaffected.
 
 ## The interface
 
@@ -100,6 +100,16 @@ Every constructor field is optional and defaults to false, so adding a field lat
 - Received KISS data frames on the configured port are raised as `ReceivedEvent` with `from` null, `protocol` 0x00 (a whole AX.25 frame), `addressing` `Addressing.unknown` and `qualityDb` null. Other ports, parameter commands and empty data frames are ignored.
 - Optional KISS parameter commands are sent only when the host calls `setTxDelay`, `setPersistence` or `setSlotTime`; nothing is sent by default.
 - `close()` drops queued, in-flight and pending ACKMODE datagrams with `DropReason.linkClosed`, closes the event stream and closes the byte link. The same happens when the byte link closes under it. A send after close throws `StateError`.
+
+## TCP byte link
+
+`TcpByteLink.connect(host, port, timeout: ..., closeTimeout: ..., clock: ...)` from `package:modem_host/tcp.dart` connects to a TCP server such as Dire Wolf, LinBPQ or pdn-soundmodem and implements `ByteLink`. `TcpByteLink(socket, closeTimeout: ..., clock: ...)` wraps an already connected `Socket`.
+
+- The connect timeout defaults to 5 seconds and throws `TimeoutException` when it passes; a failed connection throws `SocketException` sooner and cancels the timeout. The timeout timer uses the injected `Clock`, so tests drive it with `FakeClock`. The attempt uses `Socket.startConnect`; on timeout its `ConnectionTask` is cancelled, and any socket that arrives later is destroyed.
+- `write` copies the bytes and chains writes in call order so concurrent writes do not interleave or clash; each waits for the socket flush. After close it throws `StateError`, and a write failure closes the link before rethrowing, even if the read side is healthy.
+- `close` waits for writes already accepted before it finishes or fails, then flushes, closes the sending side, destroys the socket, cancels the subscription and is idempotent. The input stream ends and `closed` completes. The wait is bounded by `closeTimeout` (default 5 seconds) on the injected clock: when it expires, the socket is destroyed, pending writes fail with a one-line `TimeoutException`, and `close` completes.
+- Pausing the `input` subscription pauses the socket stream and resuming it resumes reading.
+- When the far end closes (normal end of stream or socket error), the input stream ends, any error is forwarded on it, the socket is destroyed and the subscription cancelled, and `closed` completes. A later close completes too.
 
 ## The fake modem
 
