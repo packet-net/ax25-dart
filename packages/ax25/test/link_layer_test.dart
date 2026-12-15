@@ -47,6 +47,8 @@ void main() {
       expect(rig.b.state, 'Connected');
       expect(rig.a.context.isExtended, isTrue);
       expect(rig.b.context.isExtended, isTrue);
+      expect(rig.a.context.version22, isTrue);
+      expect(rig.b.context.version22, isTrue);
       expect(rig.a.isNegotiatingXid, isFalse);
       expect(rig.b.isNegotiatingXid, isFalse);
       expect(rig.a.context.n1, 128);

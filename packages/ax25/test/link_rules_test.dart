@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import 'package:ax25/ax25.dart';
 import 'package:ax25/src/link/context.dart' show decrementSeq;
+import 'package:ax25/src/link/frame_classifier.dart';
 import 'package:ax25/src/link/guard_evaluator.dart';
 import 'package:ax25/src/link/sdl_driver.dart';
 import 'package:ax25/src/link/subroutine_registry.dart';
@@ -97,6 +98,7 @@ SdlDriver _driver({
   SubroutineInvoker? subroutines,
   SdlMachineKind kind = SdlMachineKind.linkMux,
   bool autoDrain = false,
+  void Function(SdlEvent event, String state)? onUnhandledEvent,
 }) =>
     SdlDriver(
       kind: kind,
@@ -109,6 +111,7 @@ SdlDriver _driver({
         emitUpward: (signal) => signals?.add(signal),
         emitMdlSignal: (_) {},
         onLmSeizeRequest: () => false,
+        onUnhandledEvent: onUnhandledEvent,
       ),
       subroutines: subroutines,
       autoDrainIFrameQueue: autoDrain,
@@ -585,6 +588,145 @@ void main() {
     }
   });
 
+  test('stray wire frames of every type in every state are discarded and reported as unhandled', () {
+    final local = Callsign('LOCAL');
+    final remote = Callsign('REMOTE');
+    final frames = <Ax25Frame>[
+      Ax25Frame.i(destination: local, source: remote, nr: 0, ns: 0, info: const <int>[1]),
+      Ax25Frame.rr(destination: local, source: remote, nr: 0, isCommand: true, pollFinal: true),
+      Ax25Frame.rr(destination: local, source: remote, nr: 0, isCommand: false, pollFinal: true),
+      Ax25Frame.rnr(destination: local, source: remote, nr: 0, isCommand: true),
+      Ax25Frame.rnr(destination: local, source: remote, nr: 0, isCommand: false),
+      Ax25Frame.rej(destination: local, source: remote, nr: 0, isCommand: true),
+      Ax25Frame.rej(destination: local, source: remote, nr: 0, isCommand: false),
+      Ax25Frame.srej(destination: local, source: remote, nr: 0, isCommand: true),
+      Ax25Frame.srej(destination: local, source: remote, nr: 0, isCommand: false),
+      Ax25Frame.sabm(destination: local, source: remote, pollFinal: true),
+      Ax25Frame.sabme(destination: local, source: remote, pollFinal: true),
+      Ax25Frame.disc(destination: local, source: remote, pollFinal: true),
+      Ax25Frame.dm(destination: local, source: remote, pollFinal: true),
+      Ax25Frame.ua(destination: local, source: remote, pollFinal: true),
+      Ax25Frame.frmr(destination: local, source: remote, info: const <int>[0, 0, 0]),
+      Ax25Frame.ui(destination: local, source: remote, info: const <int>[1]),
+      Ax25Frame.ui(destination: local, source: remote, info: const <int>[1], isCommand: false),
+      Ax25Frame.xid(
+          destination: local, source: remote, info: encodeXid(const XidParameters()), isCommand: true, pollFinal: true),
+      Ax25Frame.xid(
+          destination: local,
+          source: remote,
+          info: encodeXid(const XidParameters()),
+          isCommand: false,
+          pollFinal: true),
+      Ax25Frame.test(destination: local, source: remote, isCommand: true, pollFinal: true),
+      Ax25Frame.test(destination: local, source: remote, isCommand: false),
+    ];
+    for (final state in dataLinkPages.keys) {
+      var stateUnhandled = 0;
+      for (final frame in frames) {
+        SdlDriver freshDriver() {
+          final ctx = _context()
+            ..acceptIncoming = true
+            ..layer3Initiated = true
+            ..vs = 0
+            ..va = 0
+            ..vr = 0
+            ..k = 4;
+          final driver = _driver(
+            context: ctx,
+            statePages: dataLinkPages,
+            initialState: state,
+            kind: SdlMachineKind.dataLink,
+            scheduler: _TestScheduler(),
+          );
+          return driver;
+        }
+
+        final event = classifyAx25Frame(frame);
+        final unhandled = <(Ax25Event, String)>[];
+        final driver = _driver(
+          context: _context()
+            ..acceptIncoming = true
+            ..layer3Initiated = true
+            ..vs = 0
+            ..va = 0
+            ..vr = 0
+            ..k = 4,
+          statePages: dataLinkPages,
+          initialState: state,
+          kind: SdlMachineKind.dataLink,
+          scheduler: _TestScheduler(),
+          onUnhandledEvent: (event, seenState) => unhandled.add((event.name, seenState)),
+        );
+        final SdlPostResult result;
+        try {
+          result = driver.postEvent(event);
+        } catch (error) {
+          fail('state $state frame ${frame.type.mnemonic}: ${error.toString()}');
+        }
+        if (result.root?.transitionId == 'unhandled') {
+          stateUnhandled++;
+          expect(unhandled.lastOrNull, (event.name, state), reason: 'state $state ${frame.type.mnemonic}');
+        }
+        // Exercise the link's Disconnected/AwaitingRelease reclassification too.
+        if (state == 'Disconnected') {
+          final reclassified = reclassifyForDisconnected(event, frame);
+          expect(() => freshDriver().postEvent(reclassified), returnsNormally);
+        } else if (state == 'AwaitingRelease') {
+          final reclassified = reclassifyForAwaitingRelease(event, frame);
+          expect(() => freshDriver().postEvent(reclassified), returnsNormally);
+        }
+      }
+      expect(stateUnhandled, greaterThan(0), reason: 'state $state must report at least one stray frame');
+    }
+  });
+
+  test('XID-negotiated modulus drives the version_2_2 guard like packet.net and ax25-ts', () {
+    final ctx = Ax25SessionContext(local: Callsign('LOCAL'), remote: Callsign('REMOTE'))
+      ..isExtended = true
+      ..version22 = true
+      ..srejEnabled = true
+      ..implicitReject = false
+      ..rejectMode = RejectMode.selective
+      ..n1 = 256
+      ..k = 32
+      ..n2 = 10;
+    final scheduler = _TestScheduler();
+    final sent = <Ax25Frame>[];
+    final mdl = ManagementDataLink(
+      linkContext: ctx,
+      scheduler: scheduler,
+      sendFrame: sent.add,
+      onSignal: (_) {},
+      quirks: Ax25SessionQuirks.defaults,
+      tm201: const Duration(seconds: 3),
+    );
+    mdl.negotiate();
+    expect(mdl.isNegotiating, isTrue);
+    const response = XidParameters(
+      classesOfProcedures: ClassesOfProcedures(halfDuplex: true),
+      hdlcOptionalFunctions: HdlcOptionalFunctions(reject: RejectMode.implicit, modulo128: false),
+      iFieldLengthRxBits: 2048,
+      windowSizeRx: 4,
+      ackTimerMillis: 6000,
+      retries: 10,
+    );
+    mdl.onXidResponseReceived(
+      Ax25Frame.xid(
+        destination: ctx.local,
+        source: ctx.remote,
+        info: encodeXid(response),
+        isCommand: false,
+        pollFinal: true,
+      ),
+      response,
+    );
+    expect(mdl.isNegotiating, isFalse);
+    expect(ctx.isExtended, isFalse);
+    expect(ctx.version22, isFalse);
+    expect(evaluateGuardAtom(Ax25Guard.version22, ctx, scheduler, null), isFalse);
+    expect(evaluateGuardAtom(Ax25Guard.mod8, ctx, scheduler, null), isTrue);
+  });
+
   test('table dispatch requires exactly one matching transition and one matching subroutine path', () {
     final ctx = _context();
     final ambiguousPages = <String, StatePage>{
@@ -616,11 +758,17 @@ void main() {
       throwsA(isA<SdlTableException>().having((error) => error.kind, 'kind', SdlTableErrorKind.noGuardMatch)),
     );
 
-    final missing = _driver(context: ctx, statePages: {'C': _page('C', [])}, initialState: 'C');
-    expect(
-      () => missing.postEvent(const SdlEvent(Ax25Event.t1Expiry)),
-      throwsA(isA<SdlTableException>().having((error) => error.kind, 'kind', SdlTableErrorKind.noTransition)),
+    final unhandledCalls = <(Ax25Event, String)>[];
+    final missing = _driver(
+      context: _context(),
+      statePages: {'C': _page('C', [])},
+      initialState: 'C',
+      onUnhandledEvent: (event, state) => unhandledCalls.add((event.name, state)),
     );
+    final missingResult = missing.postEvent(const SdlEvent(Ax25Event.t1Expiry));
+    expect(missingResult.root?.transitionId, 'unhandled');
+    expect(missing.state, 'C');
+    expect(unhandledCalls, [(Ax25Event.t1Expiry, 'C')]);
 
     final callSubroutinePages = <String, StatePage>{
       'C': _page('C', [
