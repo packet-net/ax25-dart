@@ -145,6 +145,25 @@ void main() {
       expect(rig.bJournal.data, ['lost']);
     });
 
+    test('REJ recovers more than one window without waiting for T1', () async {
+      final rig = await Rig.connected(extended: false, aOptions: const Ax25LinkOptions(k: 4));
+      addTearDown(rig.close);
+      expect(rig.a.context.k, 4);
+      rig.aModem.injectDrops(1, reason: DropReason.expired);
+      for (var i = 0; i < 6; i++) {
+        rig.a.sendData('f$i'.codeUnits);
+      }
+      await settle();
+      await pumpUntil(
+        rig.clock,
+        () => rig.bJournal.data.length == 6 && rig.a.state == 'Connected' && rig.b.state == 'Connected',
+        step: const Duration(milliseconds: 10),
+        max: const Duration(seconds: 2),
+      );
+      expect(rig.bJournal.data, ['f0', 'f1', 'f2', 'f3', 'f4', 'f5']);
+      expect(rig.a.context.t1HadExpired, isFalse, reason: 'recovery must be driven by REJ, not a T1 expiry');
+    });
+
     test('REJ path recovers two frames with the first dropped', () async {
       final rig = await Rig.connected(extended: false);
       addTearDown(rig.close);
@@ -231,6 +250,40 @@ void main() {
       await pumpFor(rig.clock, const Duration(milliseconds: 1300), step: const Duration(milliseconds: 100));
       expect(rig.a.state, 'Connected');
       expect(rig.bJournal.data, ['bracket']);
+    });
+
+    test('a plain KISS-style link adapts T1V through the tables SRT smoothing', () async {
+      final rig = await Rig.connected(
+        capabilities: ModemCapabilities.plainModem,
+        aOptions: const Ax25LinkOptions(
+          t1: Duration(seconds: 10),
+          t2: Duration(seconds: 3),
+          k: 6,
+        ),
+        bOptions: const Ax25LinkOptions(
+          t1: Duration(seconds: 10),
+          t2: Duration(seconds: 3),
+          k: 6,
+        ),
+      );
+      addTearDown(rig.close);
+      expect(rig.b.context.k, 6);
+      expect(rig.b.context.srtMs, 5000);
+      expect(rig.b.context.t1vMs, 10000);
+      expect(rig.b.context.rc, 0);
+
+      rig.b.sendData('b'.codeUnits);
+      await settle();
+      await pumpFor(rig.clock, const Duration(milliseconds: 20));
+      expect(rig.b.context.va, 0);
+      expect(rig.b.isRunning('T1'), isTrue);
+      await pumpFor(rig.clock, const Duration(seconds: 3), step: const Duration(milliseconds: 10));
+      await pumpFor(rig.clock, const Duration(milliseconds: 20));
+      expect(rig.b.context.va, 1);
+      // 3.020 s elapsed of 10 s: SRT = 7/8*5000 + 1/8*3020 = 4752.5 ms.
+      expect(rig.b.context.srtMs, 4752.5);
+      expect(rig.b.context.t1vMs, 9505);
+      expect(rig.b.context.k, 6);
     });
 
     test('bounds the window from LinkState burst room', () async {

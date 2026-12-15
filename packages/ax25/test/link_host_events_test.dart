@@ -32,12 +32,17 @@ final class _TestByteLink implements ByteLink {
 }
 
 final class ManualModem implements Modem {
-  ManualModem({this.capabilities = ModemCapabilities.plainModem});
+  ManualModem({
+    this.capabilities = ModemCapabilities.plainModem,
+    bool syncEvents = false,
+    this.dropSynchronously = false,
+  }) : _events = StreamController<ModemEvent>.broadcast(sync: syncEvents);
 
   @override
   final ModemCapabilities capabilities;
 
-  final StreamController<ModemEvent> _events = StreamController<ModemEvent>.broadcast();
+  final bool dropSynchronously;
+  final StreamController<ModemEvent> _events;
   final List<(int, int, SendPriority, List<int>)> sent = <(int, int, SendPriority, List<int>)>[];
   String? _identity;
   bool _closed = false;
@@ -68,6 +73,9 @@ final class ManualModem implements Modem {
     if (_closed) throw StateError('closed');
     if (_identity == null) return const SendNoIdentity();
     sent.add((tag, protocol, priority, List<int>.of(datagram)));
+    if (dropSynchronously) {
+      _events.add(DroppedEvent(tag: tag, reason: DropReason.expired));
+    }
     return const SendAccepted();
   }
 
@@ -98,9 +106,10 @@ LinkStateEvent _linkState({
   int? burstRoom,
   Duration? replyUpper,
   LinkKnowledge knowledge = LinkKnowledge.ownEstimate,
+  Callsign? address,
 }) =>
     LinkStateEvent(
-      address: LinkAddress.fromAscii(bob.toString()),
+      address: LinkAddress.fromAscii((address ?? bob).toString()),
       located: located,
       format: located ? 0 : null,
       rateBitsPerSecond: outRate,
@@ -113,12 +122,45 @@ LinkStateEvent _linkState({
       replyWaitUpper: replyUpper,
     );
 
-ReceivedEvent _received(Ax25Frame frame) => ReceivedEvent(
+ReceivedEvent _received(Ax25Frame frame, {Callsign? from}) => ReceivedEvent(
       datagram: frame.toBytes(),
-      from: LinkAddress.fromKey(LinkAddress.fromAscii(bob.toString()).key),
+      from: LinkAddress.fromKey(LinkAddress.fromAscii((from ?? bob).toString()).key),
       protocol: 0,
       addressing: Addressing.toThisStation,
     );
+
+TransmittedEvent _transmitted(int tag, {Callsign? to}) => TransmittedEvent(
+      tag: tag,
+      to: LinkAddress.fromAscii((to ?? bob).toString()),
+      burst: 1,
+      format: 0,
+      rateBitsPerSecond: 1200,
+      airtime: const Duration(milliseconds: 100),
+      time: const Duration(milliseconds: 100),
+    );
+
+Ax25Frame _decode(List<int> bytes) {
+  try {
+    return decodeFrame(bytes);
+  } catch (_) {
+    return decodeFrame(bytes, extended: true);
+  }
+}
+
+void _completeConnect(ManualModem modem, Ax25Link link, Callsign remote) {
+  final tag = modem.sent.last.$1;
+  modem.emit(
+    TransmittedEvent(
+      tag: tag,
+      to: LinkAddress.fromAscii(remote.toString()),
+      burst: 1,
+      format: 0,
+      rateBitsPerSecond: 1200,
+      airtime: const Duration(milliseconds: 100),
+      time: const Duration(milliseconds: 100),
+    ),
+  );
+}
 
 void main() {
   test('ChannelBusy suspends timers only when the modem capability reports it', () async {
@@ -446,5 +488,375 @@ void main() {
     expect(link.timeRemaining('T1'), const Duration(seconds: 10));
     await host.close();
     await modem.close();
+  });
+  test('adaptive link starts at first-contact K=1 and T1=30 s with an empty snapshot and no LinkState', () async {
+    final clock = FakeClock();
+    final modem = ManualModem(capabilities: ModemCapabilities.adaptiveModem);
+    final host = Ax25Host(modem, identity: alice, clock: clock);
+    addTearDown(host.close);
+    addTearDown(modem.close);
+    final link = host.addLink(
+      bob,
+      options: const Ax25LinkOptions(t1: Duration(seconds: 6), k: 2, acceptIncoming: false),
+    );
+    expect(modem.snapshot(), isEmpty);
+    expect(link.context.k, 1);
+    expect(link.context.t1vMs, 30000);
+    expect(link.context.srtMs, 15000);
+  });
+
+  test('adaptive responder retunes after connect dispatch: first contact 30 s, located 8.453 s', () async {
+    for (final located in <LinkStateEvent?>[
+      null,
+      _linkState(
+        located: true,
+        outRate: 9600,
+        backRate: 9600,
+        burstRoom: 4096,
+        replyUpper: const Duration(milliseconds: 2203),
+        address: alice,
+      ),
+    ]) {
+      final clock = FakeClock();
+      final modem = ManualModem(capabilities: ModemCapabilities.adaptiveModem);
+      final host = Ax25Host(modem, identity: bob, clock: clock);
+      addTearDown(host.close);
+      addTearDown(modem.close);
+      final link = host.addLink(alice, options: const Ax25LinkOptions(t1: Duration(seconds: 6), k: 2));
+      if (located != null) {
+        modem.emit(located);
+        await settle();
+        expect(link.context.k, 7);
+        expect(link.context.t1vMs, 8453);
+      }
+      modem.emit(
+        _received(
+          Ax25Frame.sabm(destination: bob, source: alice, pollFinal: true),
+          from: alice,
+        ),
+      );
+      await settle();
+      expect(link.state, 'Connected');
+      if (located == null) {
+        expect(link.context.k, 1);
+        expect(link.context.t1vMs, 30000);
+        expect(link.context.srtMs, 15000);
+      } else {
+        expect(link.context.k, 7);
+        expect(link.context.t1vMs, 8453, reason: 'the table SRT/T1V reset must not overwrite the retune');
+        expect(link.context.srtMs, 4226.5);
+      }
+    }
+  });
+
+  test('frames are sent freely and an expedited response goes ordinary while same-station ordinary is ahead', () async {
+    final clock = FakeClock();
+    final modem = ManualModem(capabilities: ModemCapabilities.plainModem);
+    final host = Ax25Host(modem, identity: alice, clock: clock);
+    addTearDown(host.close);
+    addTearDown(modem.close);
+    final link = host.addLink(
+      bob,
+      options: const Ax25LinkOptions(k: 4, t2: Duration.zero, acceptIncoming: false),
+    );
+    link.connect(extended: false);
+    await settle();
+    _completeConnect(modem, link, bob);
+    await settle();
+    modem.emit(_received(Ax25Frame.ua(destination: alice, source: bob, pollFinal: true)));
+    await settle();
+    expect(link.state, 'Connected');
+
+    for (var i = 0; i < 3; i++) {
+      link.sendData('x$i'.codeUnits);
+    }
+    await settle();
+    final dataTags = <int>[];
+    for (final record in modem.sent.skip(1)) {
+      final frame = _decode(record.$4);
+      if (frame.type == Ax25FrameType.i) {
+        expect(record.$3, SendPriority.ordinary);
+        dataTags.add(record.$1);
+      }
+    }
+    expect(dataTags, hasLength(3), reason: 'no one-un-Transmitted-frame pacing');
+
+    link.flowOff();
+    await settle();
+    final rnrRecord = modem.sent.last;
+    final rnr = _decode(rnrRecord.$4);
+    expect(rnr.type, Ax25FrameType.rnr);
+    expect(rnr.isCommand, isFalse);
+    expect(rnrRecord.$3, SendPriority.ordinary, reason: 'ordinary I frames are still ahead to BOB');
+
+    for (final tag in dataTags) {
+      modem.emit(DroppedEvent(tag: tag, reason: DropReason.expired));
+    }
+    modem.emit(TransmittedEvent(
+        tag: rnrRecord.$1,
+        to: LinkAddress.fromAscii(bob.toString()),
+        burst: 1,
+        format: 0,
+        rateBitsPerSecond: 1200,
+        airtime: const Duration(milliseconds: 100),
+        time: const Duration(milliseconds: 100)));
+    await settle();
+    link.flowOn();
+    await settle();
+    final rrRecord = modem.sent.last;
+    final rr = _decode(rrRecord.$4);
+    expect(rr.type, Ax25FrameType.rr);
+    expect(rr.isCommand, isTrue);
+    expect(rrRecord.$3, SendPriority.expedited);
+  });
+
+  test('bracket bound drops a lost BurstFinished 15 s after its stated end and releases timers', () async {
+    final clock = FakeClock();
+    final modem = ManualModem(
+      capabilities: const ModemCapabilities(receivingBracket: true, channelBusy: true),
+    );
+    final host = Ax25Host(modem, identity: alice, clock: clock);
+    addTearDown(host.close);
+    addTearDown(modem.close);
+    final link = host.addLink(
+      bob,
+      options: const Ax25LinkOptions(t1: Duration(seconds: 5), acceptIncoming: false),
+    );
+    link.connect(extended: false);
+    await settle();
+    final sabmTag = modem.sent.single.$1;
+    modem.emit(_transmitted(sabmTag));
+    await settle();
+    expect(link.timeRemaining('T1'), const Duration(seconds: 5));
+
+    modem.emit(
+      ReceivingEvent(
+        from: LinkAddress.fromKey(LinkAddress.fromAscii(bob.toString()).key),
+        expectedEnd: clock.now + const Duration(milliseconds: 100),
+      ),
+    );
+    await settle();
+    clock.advance(const Duration(seconds: 15));
+    await settle();
+    expect(modem.sent.length, 1, reason: 'T1 is held until the 15 s bound');
+    clock.advance(const Duration(milliseconds: 100));
+    await settle();
+    modem.emit(
+      BurstFinishedEvent(
+        from: LinkAddress.fromKey(LinkAddress.fromAscii(bob.toString()).key),
+        decoded: true,
+      ),
+    );
+    await settle();
+    clock.advance(const Duration(milliseconds: 4900));
+    await settle();
+    expect(modem.sent.length, 1, reason: 'late close is ignored and T1 resumes with its remaining 5 s');
+    clock.advance(const Duration(milliseconds: 200));
+    await settle();
+    expect(modem.sent.length, 2, reason: 'T1 expires and retries SABM after the bound released it');
+  });
+
+  test('busy hold ceiling releases timers when channel busy never clears and N2 is reached', () async {
+    final clock = FakeClock();
+    final modem = ManualModem(capabilities: const ModemCapabilities(channelBusy: true));
+    final host = Ax25Host(modem, identity: alice, clock: clock);
+    addTearDown(host.close);
+    addTearDown(modem.close);
+    final link = host.addLink(
+      bob,
+      options: const Ax25LinkOptions(t1: Duration(seconds: 1), n2: 2, acceptIncoming: false),
+    );
+    link.connect(extended: false);
+    await settle();
+    final firstTag = modem.sent.single.$1;
+    modem.emit(_transmitted(firstTag));
+    await settle();
+    modem.emit(const ChannelBusyEvent(busy: true));
+    await settle();
+
+    clock.advance(const Duration(seconds: 4));
+    await settle();
+    expect(modem.sent.length, 1, reason: 'held for 4*T1V');
+    clock.advance(const Duration(seconds: 1));
+    await settle();
+    expect(modem.sent.length, 2, reason: 'ceiling released T1 which expired after its remaining second');
+    expect(link.context.t1vMs, 1500, reason: 'the table backoff lengthened T1 after the retry');
+    final secondTag = modem.sent.last.$1;
+    modem.emit(_transmitted(secondTag));
+    await settle();
+    clock.advance(const Duration(milliseconds: 1500));
+    await settle();
+    expect(link.state, 'Disconnected', reason: 'N2 reached while busy stays true');
+    expect(modem.sent.length, 2);
+  });
+
+  test('a bracket from a third station holds T1, T3 and TM201 on another link', () async {
+    final clock = FakeClock();
+    final modem = ManualModem(
+      capabilities: const ModemCapabilities(receivingBracket: true, channelBusy: true),
+    );
+    final host = Ax25Host(modem, identity: alice, clock: clock);
+    addTearDown(host.close);
+    addTearDown(modem.close);
+    final link = host.addLink(
+      bob,
+      options: const Ax25LinkOptions(
+        t1: Duration(seconds: 2),
+        t3: Duration(seconds: 5),
+        acceptIncoming: false,
+      ),
+    );
+    link.connect(extended: false);
+    await settle();
+    final sabmTag = modem.sent.single.$1;
+    modem.emit(_transmitted(sabmTag));
+    await settle();
+    modem.emit(_received(Ax25Frame.ua(destination: alice, source: bob, pollFinal: true)));
+    await settle();
+    expect(link.state, 'Connected');
+    expect(link.isRunning('T3'), isTrue);
+
+    link.sendData('x'.codeUnits);
+    await settle();
+    final iTag = modem.sent.last.$1;
+    modem.emit(_transmitted(iTag));
+    await settle();
+    expect(link.isRunning('T1'), isTrue);
+
+    var tm201Fired = false;
+    link.arm('TM201', const Duration(seconds: 1), () => tm201Fired = true);
+
+    final carol = LinkAddress.fromKey(LinkAddress.fromAscii('CAROL').key);
+    modem.emit(ReceivingEvent(from: carol, expectedEnd: clock.now + const Duration(milliseconds: 500)));
+    await settle();
+    clock.advance(const Duration(seconds: 2));
+    await settle();
+    clock.advance(const Duration(seconds: 4));
+    await settle();
+    expect(link.state, 'Connected');
+    expect(tm201Fired, isFalse);
+
+    modem.emit(BurstFinishedEvent(from: carol, decoded: true));
+    await settle();
+    clock.advance(const Duration(seconds: 1));
+    await settle();
+    expect(tm201Fired, isTrue, reason: 'TM201 resumes after the bracket closes');
+    expect(link.state, 'Connected');
+    clock.advance(const Duration(seconds: 1));
+    await settle();
+    expect(link.state, 'TimerRecovery', reason: 'T1 resumes and expires after the bracket closes');
+  });
+
+  test('T2 is never paused by a channel busy hold or a receiving bracket', () async {
+    for (final busy in <bool>[true, false]) {
+      final clock = FakeClock();
+      final modem = ManualModem(
+        capabilities: const ModemCapabilities(channelBusy: true, receivingBracket: true),
+      );
+      final host = Ax25Host(modem, identity: alice, clock: clock);
+      addTearDown(host.close);
+      addTearDown(modem.close);
+      final link = host.addLink(
+        bob,
+        options: const Ax25LinkOptions(
+          t2: Duration(seconds: 1),
+          t1: Duration(seconds: 10),
+          acceptIncoming: false,
+        ),
+      );
+      link.connect(extended: false);
+      await settle();
+      final sabmTag = modem.sent.single.$1;
+      modem.emit(_transmitted(sabmTag));
+      await settle();
+      modem.emit(_received(Ax25Frame.ua(destination: alice, source: bob, pollFinal: true)));
+      await settle();
+      expect(link.state, 'Connected');
+
+      if (busy) {
+        modem.emit(const ChannelBusyEvent(busy: true));
+      } else {
+        modem.emit(
+          ReceivingEvent(
+            from: LinkAddress.fromKey(LinkAddress.fromAscii(bob.toString()).key),
+            expectedEnd: clock.now + const Duration(seconds: 10),
+          ),
+        );
+      }
+      await settle();
+      final before = modem.sent.length;
+      modem.emit(
+        _received(
+          Ax25Frame.i(
+            destination: alice,
+            source: bob,
+            nr: 0,
+            ns: 0,
+            info: 'z'.codeUnits,
+            pollFinal: false,
+          ),
+        ),
+      );
+      await settle();
+      expect(link.isRunning('T2'), isTrue);
+      clock.advance(const Duration(seconds: 1));
+      await settle();
+      expect(modem.sent.length, before + 1, reason: 'T2 fires while busy=${busy ? 'channel' : 'bracket'}');
+      final rr = _decode(modem.sent.last.$4);
+      expect(rr.type, Ax25FrameType.rr);
+      expect(rr.nr, 1);
+    }
+  });
+
+  test('a synchronous DroppedEvent during send still arms T1 because the tag is registered first', () async {
+    final clock = FakeClock();
+    final modem = ManualModem(
+      capabilities: ModemCapabilities.plainModem,
+      syncEvents: true,
+      dropSynchronously: true,
+    );
+    final host = Ax25Host(modem, identity: alice, clock: clock);
+    addTearDown(host.close);
+    addTearDown(modem.close);
+    final link = host.addLink(
+      bob,
+      options: const Ax25LinkOptions(t1: Duration(seconds: 4), acceptIncoming: false),
+    );
+    link.connect(extended: false);
+    await settle();
+    expect(modem.sent.length, 1);
+    expect(link.isRunning('T1'), isTrue);
+    expect(link.timeRemaining('T1'), const Duration(seconds: 4));
+    clock.advance(const Duration(seconds: 4));
+    await settle();
+    expect(modem.sent.length, 2, reason: 'T1 expires and retries after the synchronous drop');
+  });
+
+  test('initiator SABM and I frames carry the digipeater path given at connect', () async {
+    final clock = FakeClock();
+    final modem = ManualModem(capabilities: ModemCapabilities.plainModem);
+    final host = Ax25Host(modem, identity: alice, clock: clock);
+    addTearDown(host.close);
+    addTearDown(modem.close);
+    final link = host.addLink(
+      bob,
+      options: const Ax25LinkOptions(t1: Duration(seconds: 10), acceptIncoming: false),
+    );
+    final digis = <Callsign>[Callsign('DIGI1', 1), Callsign('DIGI2', 2)];
+    link.connect(extended: false, digipeaters: digis);
+    await settle();
+    final sabm = _decode(modem.sent.single.$4);
+    expect(sabm.type, Ax25FrameType.sabm);
+    expect(sabm.digipeaters.map((d) => d.callsign).toList(), digis);
+    _completeConnect(modem, link, bob);
+    await settle();
+    modem.emit(_received(Ax25Frame.ua(destination: alice, source: bob, pollFinal: true)));
+    await settle();
+    expect(link.state, 'Connected');
+    link.sendData('hello'.codeUnits);
+    await settle();
+    final iframe = _decode(modem.sent.last.$4);
+    expect(iframe.type, Ax25FrameType.i);
+    expect(iframe.digipeaters.map((d) => d.callsign).toList(), digis);
   });
 }

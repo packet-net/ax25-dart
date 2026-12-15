@@ -20,14 +20,16 @@ Tuning at(
 }) =>
     LinkTuner.compute(LinkView(located, outKbit * 1000, backKbit * 1000, burstRoomBytes, replyUpper));
 
-Duration expectedTimer(double upperSeconds, double backBitsPerSecond) {
-  final fullBurst = math.max(
-    2.5,
-    ((LinkTuner.frameBytes + 2) * 8 / backBitsPerSecond) + 0.5,
-  );
-  final seconds = upperSeconds + fullBurst + (LinkTuner.peerDecodeFactor * fullBurst);
-  return Duration(microseconds: (seconds * 1000000).round());
-}
+// Literal expected timers from pdn-soundmodem LinkTunerTests.cs at
+// fa5e5ac748a0b25c5f32ff94960c2635472d5623, evaluated with
+// ReplyWait.PeerDecodeFactor = 1.5 (ReplyWait.cs at ad06f37): 2.203 + 2.5 +
+// 1.5*2.5 = 8.453 s, 2.203 + 9.3 + 1.5*9.3 = 25.453 s, and the five-second
+// burst timer variants 11.250 s, 28.250 s and 6.250 s.
+const Duration timerAt70400 = Duration(milliseconds: 8453);
+const Duration timerAt250 = Duration(milliseconds: 25453);
+const Duration burstTimerAt70400 = Duration(milliseconds: 11250);
+const Duration burstTimerAt250 = Duration(milliseconds: 28250);
+const Duration burstTimerAtZeroWait70400 = Duration(milliseconds: 6250);
 
 void main() {
   test('Until_the_link_is_located_and_both_rates_are_known_it_is_one_frame_and_thirty_seconds', () {
@@ -88,8 +90,9 @@ void main() {
   });
 
   test('The_timer_is_the_upper_wait_plus_a_full_reply_burst_and_our_decode_of_it', () {
-    expect(at(70.4, 70.4).t1v, expectedTimer(2.203, 70400));
-    expect(at(70.4, 0.25).t1v, expectedTimer(2.203, 250));
+    expect(LinkTuner.peerDecodeFactor, 1.5);
+    expect(at(70.4, 70.4).t1v, timerAt70400);
+    expect(at(70.4, 0.25).t1v, timerAt250);
   });
 
   test('The_timer_follows_the_rate_back_only', () {
@@ -112,9 +115,9 @@ void main() {
   });
 
   test('The_timer_for_the_burst_that_just_went_is_its_own_upper_wait_plus_a_full_reply_burst_and_our_decode', () {
-    expect(LinkTuner.timer(5.0, 70400), expectedTimer(5.0, 70400));
-    expect(LinkTuner.timer(5.0, 250), expectedTimer(5.0, 250));
-    expect(LinkTuner.timer(-1, 70400), expectedTimer(0, 70400), reason: 'a nonsensical figure is held at no wait');
+    expect(LinkTuner.timer(5.0, 70400), burstTimerAt70400);
+    expect(LinkTuner.timer(5.0, 250), burstTimerAt250);
+    expect(LinkTuner.timer(-1, 70400), burstTimerAtZeroWait70400, reason: 'a nonsensical figure is held at no wait');
     expect(() => LinkTuner.timer(5.0, 0), throwsArgumentError);
   });
 

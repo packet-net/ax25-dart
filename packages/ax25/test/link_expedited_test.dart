@@ -91,7 +91,7 @@ Ax25Frame _inboundI(Ax25FrameType type,
 }
 
 void main() {
-  test('expedited marking matches the frame predicate for every response type', () async {
+  test('expedited marking follows the literal frame type table, commands included', () async {
     final clock = FakeClock();
     final fake = FakeModem(
       clock: clock,
@@ -183,8 +183,16 @@ void main() {
     );
     await settle(); // DM response
 
+    const expeditedTypes = <Ax25FrameType>{
+      Ax25FrameType.rr,
+      Ax25FrameType.rnr,
+      Ax25FrameType.rej,
+      Ax25FrameType.srej,
+      Ax25FrameType.ua,
+      Ax25FrameType.dm,
+    };
     for (final record in modem.sent) {
-      final expected = record.frame.isExpeditedResponse ? SendPriority.expedited : SendPriority.ordinary;
+      final expected = expeditedTypes.contains(record.frame.type) ? SendPriority.expedited : SendPriority.ordinary;
       expect(record.priority, expected, reason: '${record.frame.type.mnemonic} ${record.frame}');
     }
     final responseTypes = <Ax25FrameType>{
@@ -210,16 +218,15 @@ void main() {
         containsAll(<Ax25FrameType>{
           Ax25FrameType.sabm,
           Ax25FrameType.i,
-          Ax25FrameType.rr,
         }));
-    // Commands are not expedited: SABM, I and the RR command from FLOW-ON.
-    expect(
-      modem.sent.where((r) => r.frame.type == Ax25FrameType.rr && r.priority == SendPriority.expedited).isNotEmpty,
-      isTrue,
-    );
+    // The RR command from FLOW-ON is expedited by frame type, as C#
+    // Ax25Header.IsExpedited ignores the command/response bit.
+    final rrCommands = modem.sent.where((r) => r.frame.type == Ax25FrameType.rr && r.frame.isCommand).toList();
+    expect(rrCommands, isNotEmpty);
+    expect(rrCommands.every((r) => r.priority == SendPriority.expedited), isTrue);
   });
 
-  test('linked I/S and U commands and responses follow the predicate', () {
+  test('frame predicates distinguish response-only from the C# expedited set', () {
     final iCmd = Ax25Frame.i(destination: alice, source: bob, nr: 0, ns: 0);
     final iResp = Ax25Frame.i(
       destination: bob,
@@ -228,19 +235,39 @@ void main() {
       ns: 0,
     );
     expect(iCmd.isExpeditedResponse, isFalse);
+    expect(iCmd.isExpedited, isFalse);
     expect(iResp.isCommand || iResp.isResponse, isTrue);
+    expect(iResp.isExpedited, isFalse);
+    final sabm = Ax25Frame.sabm(destination: alice, source: bob);
+    expect(sabm.isExpedited, isFalse);
+    final frmr = Ax25Frame.frmr(
+      destination: alice,
+      source: bob,
+      info: const <int>[0, 0, 0],
+    );
+    expect(frmr.isExpedited, isFalse);
     for (final type in <Ax25FrameType>[
       Ax25FrameType.rr,
       Ax25FrameType.rnr,
       Ax25FrameType.rej,
       Ax25FrameType.srej,
     ]) {
-      final frame = switch (type) {
-        Ax25FrameType.rr => Ax25Frame.rr(destination: alice, source: bob, nr: 0, isCommand: false),
-        Ax25FrameType.rnr => Ax25Frame.rnr(destination: alice, source: bob, nr: 0, isCommand: false),
-        Ax25FrameType.rej => Ax25Frame.rej(destination: alice, source: bob, nr: 0, isCommand: false),
-        _ => Ax25Frame.srej(destination: alice, source: bob, nr: 0, isCommand: false),
-      };
+      for (final command in <bool>[true, false]) {
+        final frame = switch (type) {
+          Ax25FrameType.rr => Ax25Frame.rr(destination: alice, source: bob, nr: 0, isCommand: command),
+          Ax25FrameType.rnr => Ax25Frame.rnr(destination: alice, source: bob, nr: 0, isCommand: command),
+          Ax25FrameType.rej => Ax25Frame.rej(destination: alice, source: bob, nr: 0, isCommand: command),
+          _ => Ax25Frame.srej(destination: alice, source: bob, nr: 0, isCommand: command),
+        };
+        expect(frame.isExpedited, isTrue, reason: '${type.mnemonic} command=$command');
+        expect(frame.isExpeditedResponse, command ? isFalse : isTrue);
+      }
+    }
+    for (final frame in <Ax25Frame>[
+      Ax25Frame.ua(destination: alice, source: bob, pollFinal: false),
+      Ax25Frame.dm(destination: alice, source: bob, pollFinal: false),
+    ]) {
+      expect(frame.isExpedited, isTrue);
       expect(frame.isExpeditedResponse, isTrue);
     }
   });
