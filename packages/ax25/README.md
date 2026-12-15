@@ -56,7 +56,11 @@ exhaustively over them.
 
 - `Ax25Host` owns one `Modem`, calls `setIdentity(identity)` once at
   construction, subscribes to its single event stream and creates lower-level
-  `Ax25Link` objects with `addLink`. It maps each frame's next hop and source
+  `Ax25Link` objects with `addLink`. Optional `localCallsigns` add other
+  destination callsigns the host answers transiently, and optional
+  `onInboundFrame` sees every decoded inbound frame before routing so a
+  higher layer can add a link synchronously for a first SABM/SABME or observe
+  UI frames. It maps each frame's next hop and source
   to `LinkAddress.fromAscii(callsign)` and sends with protocol 0 (whole AX.25
   frame), a unique tag and `SendPriority.expedited` when the frame type is
   RR, RNR, REJ, SREJ, UA or DM (`Ax25Frame.isExpedited`, regardless of the
@@ -185,6 +189,68 @@ match the ax25sdl reference interpreter, which lets the mod-8 SREJ traces run
 at modulo 8 with SREJ enabled. There is no packet.net/ax25-ts difference to
 decide.
 
+## Sessions and listening
+
+`Ax25Station` owns one `Modem` and one or more callsigns. The first callsign
+is the modem identity; additional callsigns are other local addresses. It
+wraps `Ax25Host` and adds connected sessions, a listener and UI frames. All
+timers, retries and link tuning still come from the link layer.
+
+```dart
+final station = Ax25Station(
+  modem,
+  callsign: Callsign.parse('M0LTE'),
+  callsigns: [Callsign.parse('M0LTE-1')],
+  clock: clock,
+);
+
+final incoming = station.listen(); // all station callsigns; or callsigns: [...]
+incoming.listen((session) {
+  // Same Ax25Session shape as connect().
+});
+
+final session = await station.connect(
+  Callsign.parse('GB7CIP'),
+  via: [Callsign.parse('DIGI1')],
+);
+session.data.listen((chunk) { /* Uint8List */ });
+await session.write(bytes);
+await session.disconnect();
+final reason = await session.done;
+```
+
+- `connect(to, {from, via, extended})` returns a `Future<Ax25Session>`.
+  `from` defaults to the identity callsign and must belong to the station.
+  `via` is the digipeater path. The initial modulo is 8 unless
+  `extended: true` asks for modulo 128. Failures throw one of the sealed
+  `Ax25ConnectException` subclasses: `Ax25ConnectRefused` (peer sent DM),
+  `Ax25ConnectTimedOut` (N2 retry limit reached) or `Ax25ConnectClosed`
+  (station or modem closed before the UA). Each `message` is one terse line.
+- `listen({callsigns})` starts accepting inbound SABM/SABME on those
+  callsigns (all station callsigns when omitted) and returns the `incoming`
+  stream of accepted sessions. `stopListening({callsigns})` stops new
+  accepts; existing sessions continue. A station callsign that is not
+  listening draws DM through the link layer's transient non-accepting
+  Disconnected link, exactly as a non-listening `Ax25Host`.
+- `Ax25Session` exposes `local` and `remote` callsigns, a single-subscription
+  `data` stream (buffered until listened; one chunk per received I-frame),
+  `write(bytes, {pid})`, `disconnect()` and `done`. `write` splits bytes into
+  chunks of at most the link's current N1 and posts them to the link's
+  I-frame queue; its future completes when the chunks are queued, not when
+  the peer acknowledges them. It does not reassemble across N1 boundaries.
+  `done` completes with an `Ax25CloseReason`: `localDisconnect`,
+  `remoteDisconnect`, `timeout`, `reset` or `linkClosed`. `disconnect()`
+  asks the peer to disconnect and waits for `done`.
+- `sendUi(to, info, {from, pid, via})` sends a connectionless UI command
+  through the same link layer path, with or without a connected session.
+  Every received UI command the modem delivers is emitted on the station's
+  `ui` stream as an `Ax25UiFrame` (`source`, `destination`, `pid`, `info`,
+  `via`), including beacons and unproto traffic addressed elsewhere.
+- `station.close()` ends active sessions with `linkClosed`, fails a pending
+  connect with `Ax25ConnectClosed`, closes the station's streams and closes
+  the modem. Closing the modem under a station does the same for sessions
+  without closing the modem again.
+
 ## Errors
 
 Decoding rejects malformed input with `Ax25DecodeException`, carrying an
@@ -220,6 +286,55 @@ Then in `packages/ax25`:
 ```
 dart test
 ```
+
+The session tests also run two stations over paired `FakeModem`s and over a
+pair of `KissModem`s wired back to back through a fake TNC byte link, all on
+`FakeClock`.
+
+The interop test is tagged `interop` and is skipped by default through
+`packages/ax25/dart_test.yaml`. It dials a KISS TCP server carrying a real
+AX.25 stack, connects, waits for data, writes `INFO\r`, expects a reply and
+disconnects. Run it with:
+
+```
+AX25_INTEROP_HOST=127.0.0.1 \
+AX25_INTEROP_PORT=8100 \
+AX25_INTEROP_CALLSIGN=M0LTE \
+AX25_INTEROP_PEER=PN0TST \
+dart test --run-skipped -t interop
+```
+
+The defaults are those values. It was run against a LinBPQ 6.0.25.41
+container (`m0lte/linbpq:latest`) with a KISS-TCP port config:
+
+```
+SIMPLE=1
+NODECALL=PN0TST
+NODEALIAS=PNTST
+LOCATOR=IO91WL
+CTEXT:
+PN0TST interop node
+***
+PORT
+ ID=KISS
+ TYPE=ASYNC
+ PROTOCOL=KISS
+ TCPPORT=8100
+ CHANNEL=A
+ SPEED=1200
+ FRACK=3000
+ RESPTIME=200
+ RETRIES=5
+ MAXFRAME=4
+ PACLEN=256
+ QUALITY=192
+ENDPORT
+```
+
+Run the container with that `bpq32.cfg` in `/data` and publish port 8100.
+The stack sends its CTEXT banner on connect and answers `INFO` with node
+data; disconnect completes with `Ax25CloseReason.localDisconnect` when the
+stack acknowledges DISC.
 
 The link tests run on `FakeClock` with paired `FakeModem`s and replay the
 `ax25sdl` golden traces copied from the `dart-backend` branch under
