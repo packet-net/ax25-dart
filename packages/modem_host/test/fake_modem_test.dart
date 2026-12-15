@@ -472,6 +472,58 @@ void main() {
       expect(transmitted, <int>[1, 4]);
     });
 
+    test('configureLink keeps a queued datagram exactly equal to the new room', () async {
+      final clock = FakeClock();
+      final modem = FakeModem(clock: clock, airtime: const Duration(milliseconds: 10));
+      modem.configureLink(bob, format: 0, rateBitsPerSecond: 1200, datagramRoom: 100);
+      modem.setIdentity('M0LTE-1');
+      final events = EventCollector(modem.events);
+      addTearDown(events.dispose);
+
+      modem.send(List<int>.filled(10, 1), to: bob, from: alice, protocol: 0, tag: 1);
+      modem.send(List<int>.filled(40, 2), to: bob, from: alice, protocol: 0, tag: 2);
+      await events.take();
+
+      modem.configureLink(bob, format: 0, rateBitsPerSecond: 1200, datagramRoom: 40);
+      var raised = await events.take();
+      expect(raised.whereType<LinkStateEvent>().single.datagramRoom, 40);
+      expect(raised.whereType<DroppedEvent>(), isEmpty);
+
+      clock.advance(const Duration(milliseconds: 50));
+      final transmitted = (await events.take()).whereType<TransmittedEvent>().toList();
+      expect(transmitted.map((event) => event.tag), <int>[1, 2]);
+    });
+
+    test('lowering maxQueuedPerAddress reports full queues and later drain', () async {
+      final clock = FakeClock();
+      final modem = FakeModem(clock: clock, airtime: const Duration(milliseconds: 10));
+      modem.setIdentity('M0LTE-1');
+      final events = EventCollector(modem.events);
+      addTearDown(events.dispose);
+
+      modem.send(<int>[1], to: bob, from: alice, protocol: 0, tag: 1);
+      modem.send(<int>[2], to: bob, from: alice, protocol: 0, tag: 2);
+      modem.send(<int>[3], to: bob, from: alice, protocol: 0, tag: 3);
+      await events.take();
+
+      modem.maxQueuedPerAddress = 1;
+      var raised = await events.take();
+      final full = raised.whereType<CongestionEvent>().toList();
+      expect(full, hasLength(1));
+      expect(full.single.address, bob);
+      expect(full.single.writable, isFalse);
+
+      clock.advance(const Duration(milliseconds: 10));
+      raised = await events.take();
+      expect(raised.whereType<CongestionEvent>(), isEmpty);
+
+      clock.advance(const Duration(milliseconds: 10));
+      raised = await events.take();
+      final drained = raised.whereType<CongestionEvent>().toList();
+      expect(drained.single.address, bob);
+      expect(drained.single.writable, isTrue);
+    });
+
     test('forgetLink drops the address queue with forgotten', () async {
       final clock = FakeClock();
       final modem = FakeModem(clock: clock, airtime: const Duration(milliseconds: 10));

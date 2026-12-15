@@ -13,9 +13,9 @@ library;
 /// adding a field later is not a breaking change for a modem that constructs
 /// a statement without it. A host should branch on the individual fields it
 /// needs rather than on [adaptive]. The adaptive modem supports everything
-/// here. The KISS shim in this package reports what its TNC and configuration
-/// provide: no cancel, no channel busy, no path reports, no receiving bracket,
-/// and exact transmitted only when ACKMODE is in use.
+/// here. The KISS shim in this package (`KissModem`) reports what its TNC and
+/// configuration provide: no cancel, no channel busy, no path reports, no
+/// receiving bracket, and exact transmitted only when ACKMODE is in use.
 final class ModemCapabilities {
   const ModemCapabilities({
     this.adaptive = false,

@@ -52,7 +52,19 @@ final class FakeModem implements Modem {
   int? get maxQueuedPerAddress => _maxQueuedPerAddress;
 
   set maxQueuedPerAddress(int? value) {
-    _maxQueuedPerAddress = _checkMaxQueued(value);
+    final checked = _checkMaxQueued(value);
+    _maxQueuedPerAddress = checked;
+    for (final address in _queuedCounts.keys.toList()) {
+      final count = _queuedCounts[address] ?? 0;
+      final full = checked != null && count >= checked;
+      if (full) {
+        if (_fullAddresses.add(address)) {
+          _emit(CongestionEvent(address: address, writable: false));
+        }
+      } else if (_fullAddresses.remove(address)) {
+        _emit(CongestionEvent(address: address, writable: true));
+      }
+    }
   }
 
   static int? _checkMaxQueued(int? value) {
@@ -420,8 +432,12 @@ final class FakeModem implements Modem {
     } else {
       _queuedCounts[address] = count;
     }
-    if (_fullAddresses.remove(address)) {
-      _emit(CongestionEvent(address: address, writable: true));
+    if (_fullAddresses.contains(address)) {
+      final limit = maxQueuedPerAddress;
+      if (limit == null || count < limit) {
+        _fullAddresses.remove(address);
+        _emit(CongestionEvent(address: address, writable: true));
+      }
     }
   }
 
