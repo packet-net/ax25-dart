@@ -1,5 +1,5 @@
 name: ax25
-description: AX.25 v2.2 frame, address, PID and XID codec in pure Dart.
+description: AX.25 v2.2 codec and SDL-driven link layer in pure Dart.
 version: 0.1.0
 publish_to: none
 resolution: workspace
@@ -7,6 +7,15 @@ resolution: workspace
 environment:
   sdk: ^3.6.0
 
+dependencies:
+  ax25sdl:
+    git:
+      url: https://github.com/packet-net/ax25sdl.git
+      ref: dart-backend
+      path: spec/dart
+  modem_host: ^0.1.0
+
 dev_dependencies:
   lints: ^6.0.0
   test: ^1.25.0
+  yaml: ^3.1.0

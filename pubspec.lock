@@ -33,6 +33,15 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "2.13.1"
+  ax25sdl:
+    dependency: transitive
+    description:
+      path: "spec/dart"
+      ref: dart-backend
+      resolved-ref: "5878ce9254329f775f49ab12fa960061b3824f23"
+      url: "https://github.com/packet-net/ax25sdl.git"
+    source: git
+    version: "0.1.0"
   boolean_selector:
     dependency: transitive
     description:
