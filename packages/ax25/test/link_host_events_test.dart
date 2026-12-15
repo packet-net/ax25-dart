@@ -686,6 +686,151 @@ void main() {
     expect(modem.sent.length, 2);
   });
 
+  test('busy stuck forever with an unreported SABM reaches N2 after the ceiling', () async {
+    final clock = FakeClock();
+    final modem = ManualModem(capabilities: const ModemCapabilities(channelBusy: true));
+    final host = Ax25Host(modem, identity: alice, clock: clock);
+    addTearDown(host.close);
+    addTearDown(modem.close);
+    final link = host.addLink(
+      bob,
+      options: const Ax25LinkOptions(t1: Duration(seconds: 1), n2: 2, acceptIncoming: false),
+    );
+    modem.emit(const ChannelBusyEvent(busy: true));
+    await settle();
+    link.connect(extended: false);
+    await settle();
+    expect(modem.sent.length, 1, reason: 'the only SABM is never reported transmitted');
+
+    clock.advance(const Duration(seconds: 4));
+    await settle();
+    expect(link.timeRemaining('T1'), const Duration(seconds: 1), reason: 'ceiling armed T1 unheld');
+    clock.advance(const Duration(seconds: 1));
+    await settle();
+    expect(link.context.rc, 2);
+    expect(modem.sent.length, 1, reason: 'the retry SABM is the still-outstanding duplicate');
+    expect(link.timeRemaining('T1'), const Duration(milliseconds: 1500), reason: 'overridden T1 runs unheld');
+    clock.advance(const Duration(milliseconds: 1500));
+    await settle();
+    expect(link.state, 'Disconnected', reason: 'N2 reached while channel busy stayed true');
+  });
+
+  test('busy stuck forever with only the retry unreported reaches N2 after the ceiling', () async {
+    final clock = FakeClock();
+    final modem = ManualModem(capabilities: const ModemCapabilities(channelBusy: true));
+    final host = Ax25Host(modem, identity: alice, clock: clock);
+    addTearDown(host.close);
+    addTearDown(modem.close);
+    final link = host.addLink(
+      bob,
+      options: const Ax25LinkOptions(t1: Duration(seconds: 1), n2: 2, acceptIncoming: false),
+    );
+    link.connect(extended: false);
+    await settle();
+    final firstTag = modem.sent.single.$1;
+    modem.emit(const ChannelBusyEvent(busy: true));
+    await settle();
+    modem.emit(_transmitted(firstTag));
+    await settle();
+    expect(link.timeRemaining('T1'), const Duration(seconds: 1));
+
+    clock.advance(const Duration(seconds: 4));
+    await settle();
+    clock.advance(const Duration(seconds: 1));
+    await settle();
+    expect(modem.sent.length, 2);
+    expect(link.context.rc, 2);
+    expect(link.timeRemaining('T1'), const Duration(milliseconds: 1500), reason: 'overridden retry T1 runs unheld');
+    clock.advance(const Duration(milliseconds: 1500));
+    await settle();
+    expect(link.state, 'Disconnected', reason: 'N2 reached while the retry was never reported');
+  });
+
+  test('unmatched and stale BurstFinished do not flush T2', () async {
+    for (final stale in <bool>[false, true]) {
+      final clock = FakeClock();
+      final modem = ManualModem(
+        capabilities: const ModemCapabilities(receivingBracket: true, channelBusy: true),
+      );
+      final host = Ax25Host(modem, identity: alice, clock: clock);
+      addTearDown(host.close);
+      addTearDown(modem.close);
+      final link = host.addLink(
+        bob,
+        options: const Ax25LinkOptions(
+          t1: Duration(seconds: 20),
+          t2: Duration(seconds: 2),
+          acceptIncoming: false,
+        ),
+      );
+      link.connect(extended: false);
+      await settle();
+      final sabmTag = modem.sent.single.$1;
+      modem.emit(_transmitted(sabmTag));
+      await settle();
+      modem.emit(_received(Ax25Frame.ua(destination: alice, source: bob, pollFinal: true)));
+      await settle();
+      expect(link.state, 'Connected');
+      final bobAddress = LinkAddress.fromKey(LinkAddress.fromAscii(bob.toString()).key);
+      if (stale) {
+        modem.emit(ReceivingEvent(from: bobAddress, expectedEnd: clock.now + const Duration(milliseconds: 100)));
+        await settle();
+        clock.advance(const Duration(seconds: 15, milliseconds: 200));
+        await settle();
+      }
+      final before = modem.sent.length;
+      modem.emit(
+        _received(
+          Ax25Frame.i(destination: alice, source: bob, nr: 0, ns: 0, info: 'z'.codeUnits),
+        ),
+      );
+      await settle();
+      expect(link.isRunning('T2'), isTrue);
+      final closeFrom = stale ? bobAddress : LinkAddress.fromKey(LinkAddress.fromAscii('CAROL').key);
+      modem.emit(BurstFinishedEvent(from: closeFrom, decoded: true));
+      await settle();
+      expect(link.isRunning('T2'), isTrue, reason: 'stale=$stale close must not flush T2');
+      expect(modem.sent.length, before, reason: 'stale=$stale close must not post LM_SEIZE_confirm');
+      clock.advance(const Duration(seconds: 2));
+      await settle();
+      expect(modem.sent.length, before + 1, reason: 'T2 backstop sends the acknowledgement');
+    }
+  });
+
+  test('Transmitted after the ceiling armed T1 restarts T1 from TX-complete plus T1V', () async {
+    final clock = FakeClock();
+    final modem = ManualModem(capabilities: ModemCapabilities.plainModem);
+    final host = Ax25Host(modem, identity: alice, clock: clock);
+    addTearDown(host.close);
+    addTearDown(modem.close);
+    final link = host.addLink(
+      bob,
+      options: const Ax25LinkOptions(t1: Duration(seconds: 1), n2: 10, acceptIncoming: false),
+    );
+    link.connect(extended: false);
+    await settle();
+    final tag = modem.sent.single.$1;
+    clock.advance(const Duration(seconds: 4));
+    await settle();
+    expect(link.timeRemaining('T1'), const Duration(seconds: 1));
+    clock.advance(const Duration(milliseconds: 200));
+    await settle();
+    expect(link.timeRemaining('T1'), const Duration(milliseconds: 800));
+
+    modem.emit(_transmitted(tag));
+    await settle();
+    expect(link.timeRemaining('T1'), const Duration(seconds: 1), reason: 'restarted from TX-complete');
+    expect(link.context.rc, 1);
+    clock.advance(const Duration(milliseconds: 900));
+    await settle();
+    expect(link.context.rc, 1, reason: 'the old ceiling deadline at 5.0 s did not expire T1');
+    expect(modem.sent.length, 1);
+    clock.advance(const Duration(milliseconds: 200));
+    await settle();
+    expect(link.context.rc, 2);
+    expect(modem.sent.length, 2);
+  });
+
   test('a bracket from a third station holds T1, T3 and TM201 on another link', () async {
     final clock = FakeClock();
     final modem = ManualModem(
