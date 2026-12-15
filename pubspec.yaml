@@ -1,0 +1,10 @@
+name: ax25_dart_workspace
+publish_to: none
+environment:
+  sdk: ^3.6.0
+workspace:
+  # Packages are added here as they are created, for example:
+  # - packages/modem_host
+  # - packages/ax25
+dev_dependencies:
+  lints: ^6.0.0

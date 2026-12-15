@@ -1,0 +1,41 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: [self-hosted, Linux, X64]
+    env:
+      DART_VERSION: 3.13.7
+    steps:
+      - uses: actions/checkout@v6
+      # Only GitHub-owned actions may run here, so the Dart SDK is fetched by hand into the
+      # runner account's home, pinned, and reused across runs.
+      - name: Ensure Dart
+        run: |
+          d="$HOME/.cache/dart-sdk-$DART_VERSION"
+          if [ ! -x "$d/bin/dart" ]; then
+            tmp="$(mktemp -d)"
+            curl -sSfL -o "$tmp/sdk.zip" "https://storage.googleapis.com/dart-archive/channels/stable/release/$DART_VERSION/sdk/dartsdk-linux-x64-release.zip"
+            python3 -c "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$tmp/sdk.zip" "$tmp"
+            chmod -R u+x "$tmp/dart-sdk/bin"
+            mkdir -p "$(dirname "$d")" && mv "$tmp/dart-sdk" "$d" && rm -rf "$tmp"
+          fi
+          echo "$d/bin" >> "$GITHUB_PATH"
+      - run: dart --version
+      - run: dart pub get
+      - run: dart format --output=none --set-exit-if-changed .
+      - run: dart analyze --fatal-infos
+      - name: Test pure Dart packages
+        run: |
+          for p in packages/*/; do
+            [ -d "$p/test" ] || continue
+            grep -q 'sdk: flutter' "$p/pubspec.yaml" && continue
+            (cd "$p" && dart test)
+          done
