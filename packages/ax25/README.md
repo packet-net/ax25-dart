@@ -17,7 +17,7 @@ Frames are KISS-form bytes: no opening or closing flags and no FCS.
 
 ## Errors
 
-Decoding rejects malformed input with `Ax25DecodeException`, carrying an `Ax25DecodeError` reason and an optional octet offset. No range or type error escapes the decoder. Callsign octets with bit 0 set, trailing bytes after a frame's information field, and bytes after the XID Group Length field are rejected.
+Decoding rejects malformed input with `Ax25DecodeException`, carrying an `Ax25DecodeError` reason and an optional octet offset. No range or type error escapes the decoder. Callsign octets with bit 0 set, an information field on an S frame or on a U frame that carries none (SABM, SABME, DISC, DM, UA), and bytes after the XID Group Length field are rejected.
 
 ## XID octet order
 

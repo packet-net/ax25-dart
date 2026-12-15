@@ -68,6 +68,13 @@ enum XidParameterError {
 
   /// Half duplex and full duplex were both set or both clear.
   illegalDuplex,
+
+  /// A numeric parameter value was outside the range Figure 4.5 allows; for
+  /// Window Size that is above 127 (bit 7 is fixed at 0).
+  outOfRange,
+
+  /// A later PI/PL/PV triple repeated a PI whose first occurrence was kept.
+  duplicate,
 }
 
 /// The XID Classes of Procedures parameter (PI=2, PL=2, 16-bit field).
@@ -392,6 +399,7 @@ XidParameters decodeXid(List<int> input) {
   int? retries;
   final rawParameters = <int, List<int>>{};
   final invalidParameters = <XidInvalidParameter>[];
+  final seenPis = <int>{};
 
   var pos = xidHeaderLength;
   while (pos < end) {
@@ -414,10 +422,25 @@ XidParameters decodeXid(List<int> input) {
     final pv = bytes.sublist(pos, pos + pl);
     pos += pl;
 
-    if (pl == 0) {
-      if (_isKnownXidPi(pi)) rawParameters[pi] = const [];
+    final knownPi = _isKnownXidPi(pi);
+    if (knownPi && seenPis.contains(pi)) {
+      invalidParameters.add(
+        XidInvalidParameter(
+          pi: pi,
+          rawValue: pv,
+          error: XidParameterError.duplicate,
+        ),
+      );
       continue;
     }
+    if (pl == 0) {
+      if (knownPi) {
+        rawParameters[pi] = const [];
+        seenPis.add(pi);
+      }
+      continue;
+    }
+    if (knownPi) seenPis.add(pi);
 
     switch (pi) {
       case xidPiClassesOfProcedures:
@@ -474,7 +497,18 @@ XidParameters decodeXid(List<int> input) {
 
       case xidPiWindowSizeRx:
         rawParameters[pi] = List<int>.unmodifiable(pv);
-        windowSizeRx = _decodeUnsignedXid(pv);
+        final window = _decodeUnsignedXid(pv);
+        if (window > 127) {
+          invalidParameters.add(
+            XidInvalidParameter(
+              pi: pi,
+              rawValue: pv,
+              error: XidParameterError.outOfRange,
+            ),
+          );
+          break;
+        }
+        windowSizeRx = window;
         break;
 
       case xidPiAckTimer:

@@ -578,6 +578,48 @@ void main() {
           reason: 'FRMR length $length in modulo 128',
         );
       }
+
+      final destination = Ax25Address(_m0lte, commandResponseBit: false);
+      final source = Ax25Address(_g7xyz, commandResponseBit: true);
+      for (final info in [
+        <int>[],
+        [1],
+        [1, 2],
+        [1, 2, 3, 4],
+        [1, 2, 3, 4, 5, 6],
+      ]) {
+        expect(
+          () => UnnumberedFrame(
+            destination: destination,
+            source: source,
+            type: Ax25FrameType.frmr,
+            pollFinal: false,
+            info: info,
+          ),
+          throwsArgumentError,
+          reason: 'UnnumberedFrame FRMR info length ${info.length}',
+        );
+      }
+      expect(
+        UnnumberedFrame(
+          destination: destination,
+          source: source,
+          type: Ax25FrameType.frmr,
+          pollFinal: false,
+          info: [1, 2, 3],
+        ).info,
+        [1, 2, 3],
+      );
+      expect(
+        UnnumberedFrame(
+          destination: destination,
+          source: source,
+          type: Ax25FrameType.frmr,
+          pollFinal: false,
+          info: [1, 2, 3, 4, 5],
+        ).info,
+        [1, 2, 3, 4, 5],
+      );
     });
 
     test('decode rejects missing PID, unknown control and malformed extended S control', () {

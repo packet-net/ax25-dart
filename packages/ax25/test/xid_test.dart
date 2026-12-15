@@ -147,12 +147,57 @@ void main() {
       expect(toHex(direct), toHex(info));
     });
 
-    test('window size reads the whole PV as a multi-octet big-endian number', () {
-      final info = hex('82 80 00 04 08 02 01 05');
-      final decoded = decodeXid(info);
-      expect(decoded.windowSizeRx, 0x0105);
-      expect(decoded.rawParameters[8], [0x01, 0x05]);
-      expect(decoded.invalidParameters, isEmpty);
+    test('window size reads the whole PV as a multi-octet number and flags values above 127', () {
+      final valid = decodeXid(hex('82 80 00 04 08 02 00 05'));
+      expect(valid.windowSizeRx, 5);
+      expect(valid.rawParameters[8], [0x00, 0x05]);
+      expect(valid.invalidParameters, isEmpty);
+
+      final over = decodeXid(hex('82 80 00 04 08 02 01 05'));
+      expect(over.windowSizeRx, isNull);
+      expect(over.rawParameters[8], [0x01, 0x05]);
+      expect(over.invalidParameters, hasLength(1));
+      expect(over.invalidParameters.single.pi, 0x08);
+      expect(over.invalidParameters.single.rawValue, [0x01, 0x05]);
+      expect(over.invalidParameters.single.error, XidParameterError.outOfRange);
+
+      final bit7 = decodeXid(hex('82 80 00 03 08 01 85'));
+      expect(bit7.windowSizeRx, isNull);
+      expect(bit7.rawParameters[8], [0x85]);
+      expect(bit7.invalidParameters, hasLength(1));
+      expect(bit7.invalidParameters.single.pi, 0x08);
+      expect(bit7.invalidParameters.single.rawValue, [0x85]);
+      expect(bit7.invalidParameters.single.error, XidParameterError.outOfRange);
+    });
+
+    test('duplicate PI keeps the first occurrence and flags later repeats', () {
+      final plZeroRepeat = decodeXid(hex('82 80 00 05 08 01 07 08 00'));
+      expect(plZeroRepeat.windowSizeRx, 7);
+      expect(plZeroRepeat.rawParameters[8], [0x07]);
+      expect(plZeroRepeat.invalidParameters, hasLength(1));
+      expect(plZeroRepeat.invalidParameters.single.pi, 0x08);
+      expect(plZeroRepeat.invalidParameters.single.rawValue, isEmpty);
+      expect(plZeroRepeat.invalidParameters.single.error, XidParameterError.duplicate);
+
+      final valueRepeat = decodeXid(hex('82 80 00 06 08 01 07 08 01 00'));
+      expect(valueRepeat.windowSizeRx, 7);
+      expect(valueRepeat.rawParameters[8], [0x07]);
+      expect(valueRepeat.invalidParameters, hasLength(1));
+      expect(valueRepeat.invalidParameters.single.pi, 0x08);
+      expect(valueRepeat.invalidParameters.single.rawValue, [0x00]);
+      expect(valueRepeat.invalidParameters.single.error, XidParameterError.duplicate);
+
+      final invalidFirst = decodeXid(hex('82 80 00 08 02 02 00 61 02 02 00 21'));
+      expect(invalidFirst.classesOfProcedures, isNull);
+      expect(invalidFirst.rawParameters[2], [0x00, 0x61]);
+      expect(invalidFirst.invalidParameters.map((entry) => entry.error), [
+        XidParameterError.illegalDuplex,
+        XidParameterError.duplicate,
+      ]);
+      expect(invalidFirst.invalidParameters.map((entry) => entry.rawValue), [
+        [0x00, 0x61],
+        [0x00, 0x21],
+      ]);
     });
 
     test('window size 0 is accepted and encoded as a single zero octet', () {
@@ -389,7 +434,13 @@ void main() {
         decodeXid(hex('82 80 00 0a 05 02 08 00 07 01 10 08 01 05')).windowSizeRx,
         5,
       );
-      expect(decodeXid(hex('82 80 00 02 08 00')).windowSizeRx, isNull);
+      final plZero = decodeXid(hex('82 80 00 02 08 00'));
+      expect(plZero.windowSizeRx, isNull);
+      expect(plZero.rawParameters.containsKey(8), isTrue);
+      expect(plZero.rawParameters[8], isEmpty);
+      expect(plZero.rawValueOf(8), isEmpty);
+      expect(plZero.invalidParameters, isEmpty);
+      expect(decodeXid(hex('82 80 00 02 42 00')).rawParameters, isEmpty);
     });
 
     test('rejects malformed XID input with typed errors and no other error', () {
