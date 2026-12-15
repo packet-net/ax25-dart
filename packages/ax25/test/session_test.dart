@@ -19,6 +19,31 @@ final class _Setup {
   final Ax25Station b;
 }
 
+void _configureAdaptiveLinks(FakeModem aModem, FakeModem bModem) {
+  for (final to in <Callsign>[bob, bob2]) {
+    aModem.configureLink(
+      LinkAddress.fromAscii(to.toString()),
+      format: 0,
+      rateBitsPerSecond: 1200,
+      recommendedRateBitsPerSecond: 1200,
+      datagramRoom: 4096,
+      burstRoom: 600,
+      replyWaitUpper: const Duration(milliseconds: 100),
+    );
+  }
+  for (final to in <Callsign>[alice, alice2]) {
+    bModem.configureLink(
+      LinkAddress.fromAscii(to.toString()),
+      format: 0,
+      rateBitsPerSecond: 1200,
+      recommendedRateBitsPerSecond: 1200,
+      datagramRoom: 4096,
+      burstRoom: 600,
+      replyWaitUpper: const Duration(milliseconds: 100),
+    );
+  }
+}
+
 Future<_Setup> _makeStations({
   ModemCapabilities capabilities = ModemCapabilities.adaptiveModem,
   Ax25LinkOptions options = const Ax25LinkOptions(n1: 2048, k: 2),
@@ -32,28 +57,7 @@ Future<_Setup> _makeStations({
   final bModem = FakeModem(clock: clock, airtime: airtime, capabilities: capabilities);
   aModem.pairWith(bModem);
   if (configureLinks && capabilities.adaptive) {
-    for (final to in <Callsign>[bob, bob2]) {
-      aModem.configureLink(
-        LinkAddress.fromAscii(to.toString()),
-        format: 0,
-        rateBitsPerSecond: 1200,
-        recommendedRateBitsPerSecond: 1200,
-        datagramRoom: 4096,
-        burstRoom: 600,
-        replyWaitUpper: const Duration(milliseconds: 100),
-      );
-    }
-    for (final to in <Callsign>[alice, alice2]) {
-      bModem.configureLink(
-        LinkAddress.fromAscii(to.toString()),
-        format: 0,
-        rateBitsPerSecond: 1200,
-        recommendedRateBitsPerSecond: 1200,
-        datagramRoom: 4096,
-        burstRoom: 600,
-        replyWaitUpper: const Duration(milliseconds: 100),
-      );
-    }
+    _configureAdaptiveLinks(aModem, bModem);
   }
   final a = Ax25Station(aModem, callsign: alice, callsigns: aCallsigns, clock: clock, options: options);
   final b = Ax25Station(bModem, callsign: bob, callsigns: bCallsigns, clock: clock, options: options);
@@ -103,6 +107,130 @@ Future<(Ax25Session, List<Ax25Session>)> _connect(
 }
 
 List<int> _pattern(int length, int seed) => <int>[for (var i = 0; i < length; i++) (i * 31 + seed) & 0xff];
+
+final class _RecordingModem implements Modem {
+  _RecordingModem(this._inner);
+
+  final Modem _inner;
+  final List<Ax25Frame> sentFrames = <Ax25Frame>[];
+
+  @override
+  ModemCapabilities get capabilities => _inner.capabilities;
+
+  @override
+  Stream<ModemEvent> get events => _inner.events;
+
+  @override
+  IdentityResult setIdentity(String callsign) => _inner.setIdentity(callsign);
+
+  @override
+  SendAnswer send(
+    List<int> datagram, {
+    required LinkAddress to,
+    required LinkAddress from,
+    required int protocol,
+    required int tag,
+    bool reportWanted = false,
+    SendPriority priority = SendPriority.ordinary,
+  }) {
+    try {
+      sentFrames.add(decodeFrame(datagram));
+    } catch (_) {
+      try {
+        sentFrames.add(decodeFrame(datagram, extended: true));
+      } catch (_) {
+        // Not a complete AX.25 frame; record nothing.
+      }
+    }
+    return _inner.send(
+      datagram,
+      to: to,
+      from: from,
+      protocol: protocol,
+      tag: tag,
+      reportWanted: reportWanted,
+      priority: priority,
+    );
+  }
+
+  @override
+  int cancelTag(int tag) => _inner.cancelTag(tag);
+
+  @override
+  int cancelAddress(LinkAddress address) => _inner.cancelAddress(address);
+
+  @override
+  List<LinkStateEvent> snapshot() => _inner.snapshot();
+
+  @override
+  Future<void> close() => _inner.close();
+}
+
+final class _EventFaultModem implements Modem {
+  _EventFaultModem(this._inner) {
+    _innerSubscription = _inner.events.listen(
+      (event) {
+        if (!_events.isClosed) _events.add(event);
+      },
+      onDone: () {
+        if (!_events.isClosed) unawaited(_events.close());
+      },
+    );
+  }
+
+  final Modem _inner;
+  final StreamController<ModemEvent> _events = StreamController<ModemEvent>.broadcast();
+  late final StreamSubscription<ModemEvent> _innerSubscription;
+
+  void emitError(Object error, StackTrace stackTrace) {
+    if (!_events.isClosed) _events.addError(error, stackTrace);
+  }
+
+  @override
+  ModemCapabilities get capabilities => _inner.capabilities;
+
+  @override
+  Stream<ModemEvent> get events => _events.stream;
+
+  @override
+  IdentityResult setIdentity(String callsign) => _inner.setIdentity(callsign);
+
+  @override
+  SendAnswer send(
+    List<int> datagram, {
+    required LinkAddress to,
+    required LinkAddress from,
+    required int protocol,
+    required int tag,
+    bool reportWanted = false,
+    SendPriority priority = SendPriority.ordinary,
+  }) =>
+      _inner.send(
+        datagram,
+        to: to,
+        from: from,
+        protocol: protocol,
+        tag: tag,
+        reportWanted: reportWanted,
+        priority: priority,
+      );
+
+  @override
+  int cancelTag(int tag) => _inner.cancelTag(tag);
+
+  @override
+  int cancelAddress(LinkAddress address) => _inner.cancelAddress(address);
+
+  @override
+  List<LinkStateEvent> snapshot() => _inner.snapshot();
+
+  @override
+  Future<void> close() async {
+    await _inner.close();
+    await _innerSubscription.cancel();
+    if (!_events.isClosed) await _events.close();
+  }
+}
 
 void main() {
   group('two stations over FakeModem pair mode', () {
@@ -262,6 +390,67 @@ void main() {
       expect(inbound.single.remote, alice);
     });
 
+    test('refuses a connect to an extra callsign nobody listens on fast', () async {
+      final setup = await _makeStations(
+        bCallsigns: <Callsign>[bob2],
+        options: const Ax25LinkOptions(t1: Duration(seconds: 2), n2: 10),
+      );
+      await _addTeardown(setup);
+
+      Object? failure;
+      var settled = false;
+      final future = setup.a.connect(bob2).then<void>(
+        (session) {
+          fail('connect to an unlistened extra callsign should be refused');
+        },
+        onError: (Object error) {
+          failure = error;
+          settled = true;
+        },
+      );
+      await pumpUntil(
+        setup.clock,
+        () => settled,
+        step: const Duration(milliseconds: 20),
+        max: const Duration(seconds: 1),
+      );
+      await future;
+      expect(failure, isA<Ax25ConnectRefused>());
+      expect(setup.clock.now, lessThan(const Duration(seconds: 1)));
+    });
+
+    test('listen called twice for different callsigns returns working subscriptions', () async {
+      final setup = await _makeStations(
+        aCallsigns: <Callsign>[alice2],
+        bCallsigns: <Callsign>[bob2],
+      );
+      await _addTeardown(setup);
+
+      final firstAccepted = <Ax25Session>[];
+      final secondAccepted = <Ax25Session>[];
+      final firstStream = setup.b.listen(callsigns: <Callsign>[bob]);
+      final secondStream = setup.b.listen(callsigns: <Callsign>[bob2]);
+      firstStream.listen(firstAccepted.add);
+      secondStream.listen(secondAccepted.add);
+      expect(setup.b.isListening(bob), isTrue);
+      expect(setup.b.isListening(bob2), isTrue);
+
+      var settled = 0;
+      final first = setup.a.connect(bob).then<void>((session) => settled++);
+      final second = setup.a.connect(bob2, from: alice2).then<void>((session) => settled++);
+      await pumpUntil(
+        setup.clock,
+        () => settled == 2 && firstAccepted.length == 2 && secondAccepted.length == 2,
+        step: const Duration(milliseconds: 50),
+        max: const Duration(seconds: 15),
+      );
+      await first;
+      await second;
+      final expected = <String>{'$bob|$alice', '$bob2|$alice2'};
+      expect(<String>{for (final session in firstAccepted) '${session.local}|${session.remote}'}, expected);
+      expect(<String>{for (final session in secondAccepted) '${session.local}|${session.remote}'}, expected);
+    });
+
     test('times out a connect after N2 retries with a typed error', () async {
       final setup = await _makeStations(
         capabilities: ModemCapabilities.plainModem,
@@ -382,10 +571,12 @@ void main() {
       // The same stations also hold a connected session at the same time.
       final (aSession, inbound) = await _connect(setup);
       final bSession = inbound.first;
-      await setup.a.sendUi(bob, 'beacon'.codeUnits);
+      final via2 = <Callsign>[Callsign('DIGI', 2)];
+      await setup.a.sendUi(bob, 'beacon'.codeUnits, via: via2);
       await setup.b.sendUi(alice, 'reply'.codeUnits);
       await pumpUntil(setup.clock, () => atB.length == 2 && atA.length == 2, max: const Duration(seconds: 5));
       expect(String.fromCharCodes(atB.last.info), 'beacon');
+      expect(atB.last.via, orderedEquals(via2));
       expect(String.fromCharCodes(atA.last.info), 'reply');
 
       final received = <int>[];
@@ -393,6 +584,189 @@ void main() {
       await aSession.write('still connected'.codeUnits);
       await pumpUntil(setup.clock, () => received.length == 15, max: const Duration(seconds: 10));
       expect(String.fromCharCodes(received), 'still connected');
+    });
+
+    test('pausing data sends RNR, bounds frames in flight and resuming sends RR', () async {
+      final clock = FakeClock();
+      final aFake = FakeModem(
+        clock: clock,
+        airtime: const Duration(milliseconds: 20),
+        capabilities: ModemCapabilities.adaptiveModem,
+      );
+      final bFake = FakeModem(
+        clock: clock,
+        airtime: const Duration(milliseconds: 20),
+        capabilities: ModemCapabilities.adaptiveModem,
+      );
+      aFake.pairWith(bFake);
+      _configureAdaptiveLinks(aFake, bFake);
+      final aModem = _RecordingModem(aFake);
+      final bModem = _RecordingModem(bFake);
+      const options = Ax25LinkOptions(n1: 2048, k: 2);
+      final a = Ax25Station(aModem, callsign: alice, clock: clock, options: options);
+      final b = Ax25Station(bModem, callsign: bob, clock: clock, options: options);
+      addTearDown(() async {
+        await a.close();
+        await b.close();
+      });
+
+      final inbound = <Ax25Session>[];
+      b.listen().listen(inbound.add);
+      Ax25Session? aSession;
+      var settled = false;
+      final connectFuture = a.connect(bob).then<void>(
+        (session) {
+          aSession = session;
+          settled = true;
+        },
+        onError: (Object error) {
+          fail('connect failed: $error');
+        },
+      );
+      await pumpUntil(
+        clock,
+        () => inbound.length == 1 && settled,
+        step: const Duration(milliseconds: 50),
+        max: const Duration(seconds: 15),
+      );
+      await connectFuture;
+      final bSession = inbound.single;
+      final received = <List<int>>[];
+      final subscription = bSession.data.listen(received.add);
+
+      subscription.pause();
+      final payload = _pattern(2048 * 5 - 17, 13);
+      await aSession!.write(payload);
+      await pumpFor(clock, const Duration(seconds: 2), step: const Duration(milliseconds: 50));
+
+      final sentWhilePaused = aModem.sentFrames.where((frame) => frame.type == Ax25FrameType.i).length;
+      expect(
+        bModem.sentFrames.where((frame) => frame.type == Ax25FrameType.rnr),
+        isNotEmpty,
+        reason: 'pausing the data subscription sends flow-off',
+      );
+      expect(sentWhilePaused, inInclusiveRange(1, 2), reason: 'at most one window of frames is in flight');
+      expect(received, isEmpty, reason: 'a paused subscription receives nothing');
+
+      subscription.resume();
+      await pumpUntil(
+        clock,
+        () => received.fold<int>(0, (total, chunk) => total + chunk.length) == payload.length,
+        step: const Duration(milliseconds: 50),
+        max: const Duration(seconds: 20),
+      );
+      expect(received, hasLength(5));
+      expect(<int>[for (final chunk in received) ...chunk], orderedEquals(payload));
+      expect(
+        aModem.sentFrames.where((frame) => frame.type == Ax25FrameType.i).length,
+        greaterThanOrEqualTo(5),
+      );
+      expect(
+        bModem.sentFrames.where((frame) => frame.type == Ax25FrameType.rr && frame.isCommand),
+        isNotEmpty,
+        reason: 'resuming the data subscription sends flow-on',
+      );
+    });
+
+    test('UI responses are not emitted on the ui stream', () async {
+      final setup = await _makeStations();
+      await _addTeardown(setup);
+      final atB = <Ax25UiFrame>[];
+      setup.b.ui.listen(atB.add);
+
+      final response = Ax25Frame.ui(
+        destination: bob,
+        source: alice,
+        info: 'answer'.codeUnits,
+        isCommand: false,
+      );
+      expect(response.isCommand, isFalse);
+      expect(response.isResponse, isTrue);
+      final answer = setup.aModem.send(
+        response.toBytes(),
+        to: LinkAddress.fromAscii(bob.toString()),
+        from: LinkAddress.fromAscii(alice.toString()),
+        protocol: 0,
+        tag: 1000,
+      );
+      expect(answer, isA<SendAccepted>());
+      await pumpFor(setup.clock, const Duration(milliseconds: 100), step: const Duration(milliseconds: 20));
+      expect(atB, isEmpty);
+
+      await setup.a.sendUi(bob, 'command'.codeUnits);
+      await pumpUntil(setup.clock, () => atB.length == 1, max: const Duration(seconds: 5));
+      expect(String.fromCharCodes(atB.single.info), 'command');
+    });
+
+    test('ui is broadcast and does not buffer frames before a subscription', () async {
+      final setup = await _makeStations();
+      await _addTeardown(setup);
+      await setup.a.sendUi(bob, 'early'.codeUnits);
+      await pumpFor(setup.clock, const Duration(milliseconds: 100), step: const Duration(milliseconds: 20));
+
+      final first = <Ax25UiFrame>[];
+      final second = <Ax25UiFrame>[];
+      setup.b.ui.listen(first.add);
+      setup.b.ui.listen(second.add);
+      await setup.a.sendUi(bob, 'late'.codeUnits);
+      await pumpUntil(setup.clock, () => first.length == 1 && second.length == 1, max: const Duration(seconds: 5));
+      expect(String.fromCharCodes(first.single.info), 'late');
+      expect(String.fromCharCodes(second.single.info), 'late');
+    });
+
+    test('a modem event stream error is reported and does not close the station', () async {
+      final clock = FakeClock();
+      final aFake = FakeModem(
+        clock: clock,
+        airtime: const Duration(milliseconds: 20),
+        capabilities: ModemCapabilities.adaptiveModem,
+      );
+      final bFake = FakeModem(
+        clock: clock,
+        airtime: const Duration(milliseconds: 20),
+        capabilities: ModemCapabilities.adaptiveModem,
+      );
+      aFake.pairWith(bFake);
+      _configureAdaptiveLinks(aFake, bFake);
+      final aModem = _EventFaultModem(aFake);
+      const options = Ax25LinkOptions(n1: 2048, k: 2);
+      final a = Ax25Station(aModem, callsign: alice, clock: clock, options: options);
+      final b = Ax25Station(bFake, callsign: bob, clock: clock, options: options);
+      addTearDown(() async {
+        await a.close();
+        await b.close();
+      });
+
+      final errors = <Object>[];
+      a.errors.listen(errors.add);
+      aModem.emitError(StateError('modem glitch'), StackTrace.current);
+      await pumpFor(clock, const Duration(milliseconds: 20));
+      expect(errors, hasLength(1));
+      expect(errors.single, isA<StateError>());
+      expect(a.isClosed, isFalse);
+
+      final inbound = <Ax25Session>[];
+      b.listen().listen(inbound.add);
+      Ax25Session? aSession;
+      var settled = false;
+      final connectFuture = a.connect(bob).then<void>(
+        (session) {
+          aSession = session;
+          settled = true;
+        },
+        onError: (Object error) {
+          fail('station should still connect after a modem event stream error: $error');
+        },
+      );
+      await pumpUntil(
+        clock,
+        () => inbound.length == 1 && settled,
+        step: const Duration(milliseconds: 50),
+        max: const Duration(seconds: 15),
+      );
+      await connectFuture;
+      expect(aSession, isNotNull);
+      expect(a.isClosed, isFalse);
     });
 
     test('station close ends a session with linkClosed and fails a pending connect', () async {
@@ -443,5 +817,34 @@ void main() {
       expect(bReason, isNull, reason: 'the other station has not learned of the closure yet');
       expect(setup.a.isClosed, isTrue);
     });
+  });
+
+  test('Ax25LinkOptions.copyWith replaces only named fields', () {
+    const quirks = Ax25SessionQuirks(ax25Spec9AckProgressResetsRc: false);
+    const base = Ax25LinkOptions(
+      t1: Duration(seconds: 7),
+      t2: Duration(seconds: 2),
+      t3: Duration(seconds: 20),
+      tm201: Duration(seconds: 4),
+      n1: 128,
+      n2: 5,
+      k: 3,
+      halfDuplex: false,
+      acceptIncoming: false,
+      segmenterReassembler: true,
+      quirks: quirks,
+    );
+    final copy = base.copyWith(acceptIncoming: true, k: 6, n1: 256);
+    expect(copy.t1, base.t1);
+    expect(copy.t2, base.t2);
+    expect(copy.t3, base.t3);
+    expect(copy.tm201, base.tm201);
+    expect(copy.n1, 256);
+    expect(copy.n2, base.n2);
+    expect(copy.k, 6);
+    expect(copy.halfDuplex, base.halfDuplex);
+    expect(copy.acceptIncoming, isTrue);
+    expect(copy.segmenterReassembler, base.segmenterReassembler);
+    expect(identical(copy.quirks, base.quirks), isTrue);
   });
 }

@@ -110,18 +110,15 @@ final class Ax25Station {
     for (final extra in callsigns) {
       if (!_callsigns.contains(extra)) _callsigns.add(extra);
     }
-    _sessionOptions = _copyOptions(options, acceptIncoming: true);
+    _sessionOptions = options.copyWith(acceptIncoming: true);
     _host = Ax25Host(
       modem,
       identity: callsign,
       clock: clock ?? SystemClock(),
       localCallsigns: _callsigns.skip(1),
       onInboundFrame: _onInboundFrame,
-    );
-    _modemEvents = modem.events.listen(
-      (_) {},
-      onDone: _onModemClosed,
-      onError: (Object _) => _onModemClosed(),
+      onModemError: (Object error, StackTrace _) => _reportModemError(error),
+      onModemClosed: _onModemClosed,
     );
   }
 
@@ -131,13 +128,13 @@ final class Ax25Station {
 
   late final List<Callsign> _callsigns;
   late final Ax25Host _host;
-  late final StreamSubscription<ModemEvent> _modemEvents;
 
   final Set<Callsign> _listening = <Callsign>{};
   final Map<String, Ax25Session> _sessions = <String, Ax25Session>{};
   final Map<Ax25Link, Ax25Session> _sessionsByLink = <Ax25Link, Ax25Session>{};
-  final StreamController<Ax25Session> _incoming = StreamController<Ax25Session>();
-  final StreamController<Ax25UiFrame> _ui = StreamController<Ax25UiFrame>();
+  final StreamController<Ax25Session> _incoming = StreamController<Ax25Session>.broadcast();
+  final StreamController<Ax25UiFrame> _ui = StreamController<Ax25UiFrame>.broadcast();
+  final StreamController<Object> _errors = StreamController<Object>.broadcast();
 
   bool _closed = false;
 
@@ -152,15 +149,23 @@ final class Ax25Station {
 
   /// Accepted inbound sessions.
   ///
-  /// Single subscription; sessions accepted before a listener attaches are
-  /// buffered. It closes when the station closes.
+  /// Broadcast; every listener receives every accepted session. Sessions
+  /// accepted before a listener subscribes are not kept. It closes when the
+  /// station closes.
   Stream<Ax25Session> get incoming => _incoming.stream;
 
   /// Received UI commands heard by the modem.
   ///
-  /// Single subscription; frames heard before a listener attaches are
-  /// buffered. It closes when the station closes.
+  /// Broadcast; frames heard before a listener subscribes are not kept. It
+  /// closes when the station closes.
   Stream<Ax25UiFrame> get ui => _ui.stream;
+
+  /// Errors raised by the modem's event stream.
+  ///
+  /// Broadcast; errors before a listener subscribes are not kept. A modem
+  /// event stream error is reported here and does not close the station; the
+  /// station closes when the modem's event stream ends.
+  Stream<Object> get errors => _errors.stream;
 
   /// The callsigns currently accepting inbound connections.
   Set<Callsign> get listeningCallsigns => Set<Callsign>.unmodifiable(_listening);
@@ -169,10 +174,13 @@ final class Ax25Station {
   bool isListening(Callsign callsign) => _listening.contains(callsign);
 
   /// Start accepting inbound connections for [callsigns], or for every
-  /// station callsign when omitted, and return the [incoming] stream.
+  /// station callsign when omitted, and return the [incoming] broadcast
+  /// stream.
   ///
-  /// A callsign that is not listening draws DM on an inbound SABM/SABME,
-  /// exactly as the link layer's transient Disconnected link does.
+  /// Calling this again for other callsigns adds them to the listening set;
+  /// every subscriber sees every accepted session. A callsign that is not
+  /// listening draws DM on an inbound SABM/SABME, exactly as the link layer's
+  /// transient Disconnected link does.
   Stream<Ax25Session> listen({Iterable<Callsign>? callsigns}) {
     if (_closed) throw StateError('The station is closed.');
     final selected = callsigns == null ? _callsigns : callsigns.toList();
@@ -297,6 +305,11 @@ final class Ax25Station {
     _incoming.add(session);
   }
 
+  void _reportModemError(Object error) {
+    if (_closed || _errors.isClosed) return;
+    _errors.add(error);
+  }
+
   void _onSessionFinished(Ax25Session session) {
     final key = _pairKey(session.local, session.remote);
     if (identical(_sessions[key], session)) _sessions.remove(key);
@@ -330,28 +343,14 @@ final class Ax25Station {
     _sessions.clear();
     _sessionsByLink.clear();
     _listening.clear();
-    await _modemEvents.cancel();
     await _host.close();
     if (closeModem) await modem.close();
     if (!_incoming.isClosed) unawaited(_incoming.close());
     if (!_ui.isClosed) unawaited(_ui.close());
+    if (!_errors.isClosed) unawaited(_errors.close());
   }
 
   static String _pairKey(Callsign local, Callsign remote) => '$local|$remote';
-
-  static Ax25LinkOptions _copyOptions(Ax25LinkOptions options, {required bool acceptIncoming}) => Ax25LinkOptions(
-        t1: options.t1,
-        t2: options.t2,
-        t3: options.t3,
-        tm201: options.tm201,
-        n1: options.n1,
-        n2: options.n2,
-        k: options.k,
-        halfDuplex: options.halfDuplex,
-        acceptIncoming: acceptIncoming,
-        segmenterReassembler: options.segmenterReassembler,
-        quirks: options.quirks,
-      );
 }
 
 /// One connected AX.25 session.
@@ -364,6 +363,10 @@ final class Ax25Session {
     required bool inbound,
   })  : _inbound = inbound,
         _ready = inbound ? null : Completer<void>() {
+    _data = StreamController<Uint8List>(
+      onPause: _onDataPaused,
+      onResume: _onDataResumed,
+    );
     _signalSubscription = _link.signals.listen(_onSignal);
   }
 
@@ -378,12 +381,13 @@ final class Ax25Session {
 
   final bool _inbound;
   final Completer<void>? _ready;
-  final StreamController<Uint8List> _data = StreamController<Uint8List>();
+  late final StreamController<Uint8List> _data;
   final Completer<Ax25CloseReason> _done = Completer<Ax25CloseReason>();
   late final StreamSubscription<DataLinkSignal> _signalSubscription;
 
   bool _connected = false;
   bool _finished = false;
+  bool _dataPaused = false;
   bool _disconnectRequested = false;
   String? _lastError;
   Ax25CloseReason? _closeReason;
@@ -391,8 +395,10 @@ final class Ax25Session {
   /// Inbound I-frame payloads.
   ///
   /// Single subscription; data received before a listener attaches is
-  /// buffered. It closes when the session ends. Each I-frame arrives as one
-  /// chunk, without reassembly beyond the sender's N1 segmentation.
+  /// buffered. Pausing the subscription sends flow-off (RNR) through the link
+  /// layer and resuming sends flow-on; frames already in flight while paused
+  /// are buffered. It closes when the session ends. Each I-frame arrives as
+  /// one chunk, without reassembly beyond the sender's N1 segmentation.
   Stream<Uint8List> get data => _data.stream;
 
   /// Completes when the session has ended, with the reason it ended.
@@ -450,6 +456,7 @@ final class Ax25Session {
       case DataLinkSignalType.connectIndication:
         if (_connected) return;
         _connected = true;
+        if (_dataPaused) _link.flowOff();
         if (_inbound) {
           _station._onInboundSessionAccepted(this);
         } else if (_ready != null && !_ready.isCompleted) {
@@ -488,6 +495,18 @@ final class Ax25Session {
       case DataLinkSignalType.errorIndication:
         return;
     }
+  }
+
+  void _onDataPaused() {
+    if (_dataPaused) return;
+    _dataPaused = true;
+    if (_connected && !_finished) _link.flowOff();
+  }
+
+  void _onDataResumed() {
+    if (!_dataPaused) return;
+    _dataPaused = false;
+    if (_connected && !_finished) _link.flowOn();
   }
 
   void _forceClose(Ax25CloseReason reason, Ax25ConnectException error) {

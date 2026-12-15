@@ -57,10 +57,12 @@ exhaustively over them.
 - `Ax25Host` owns one `Modem`, calls `setIdentity(identity)` once at
   construction, subscribes to its single event stream and creates lower-level
   `Ax25Link` objects with `addLink`. Optional `localCallsigns` add other
-  destination callsigns the host answers transiently, and optional
+  destination callsigns the host answers transiently, optional
   `onInboundFrame` sees every decoded inbound frame before routing so a
   higher layer can add a link synchronously for a first SABM/SABME or observe
-  UI frames. It maps each frame's next hop and source
+  UI frames, `onModemError` receives modem event stream errors without ending
+  the host, and `onModemClosed` runs when the modem event stream ends.
+  `Ax25LinkOptions.copyWith` replaces named link options. It maps each frame's next hop and source
   to `LinkAddress.fromAscii(callsign)` and sends with protocol 0 (whole AX.25
   frame), a unique tag and `SendPriority.expedited` when the frame type is
   RR, RNR, REJ, SREJ, UA or DM (`Ax25Frame.isExpedited`, regardless of the
@@ -204,10 +206,15 @@ final station = Ax25Station(
   clock: clock,
 );
 
-final incoming = station.listen(); // all station callsigns; or callsigns: [...]
-incoming.listen((session) {
+final first = station.listen(callsigns: [Callsign.parse('M0LTE')]);
+final second = station.listen(callsigns: [Callsign.parse('M0LTE-1')]);
+first.listen((session) {
   // Same Ax25Session shape as connect().
 });
+second.listen((session) {
+  // Both subscriptions receive every accepted session.
+});
+station.listen(); // adds every remaining station callsign
 
 final session = await station.connect(
   Callsign.parse('GB7CIP'),
@@ -228,24 +235,34 @@ final reason = await session.done;
   (station or modem closed before the UA). Each `message` is one terse line.
 - `listen({callsigns})` starts accepting inbound SABM/SABME on those
   callsigns (all station callsigns when omitted) and returns the `incoming`
-  stream of accepted sessions. `stopListening({callsigns})` stops new
-  accepts; existing sessions continue. A station callsign that is not
-  listening draws DM through the link layer's transient non-accepting
-  Disconnected link, exactly as a non-listening `Ax25Host`.
+  broadcast stream of accepted sessions. Calling it again for other callsigns
+  adds them to the listening set; every subscriber sees every accepted
+  session, and sessions accepted before a subscription are not kept.
+  `stopListening({callsigns})` stops new accepts; existing sessions continue.
+  A station callsign that is not listening draws DM through the link layer's
+  transient non-accepting Disconnected link, exactly as a non-listening
+  `Ax25Host`.
 - `Ax25Session` exposes `local` and `remote` callsigns, a single-subscription
   `data` stream (buffered until listened; one chunk per received I-frame),
-  `write(bytes, {pid})`, `disconnect()` and `done`. `write` splits bytes into
-  chunks of at most the link's current N1 and posts them to the link's
-  I-frame queue; its future completes when the chunks are queued, not when
-  the peer acknowledges them. It does not reassemble across N1 boundaries.
-  `done` completes with an `Ax25CloseReason`: `localDisconnect`,
-  `remoteDisconnect`, `timeout`, `reset` or `linkClosed`. `disconnect()`
-  asks the peer to disconnect and waits for `done`.
+  `write(bytes, {pid})`, `disconnect()` and `done`. Pausing the `data`
+  subscription sends flow-off through the link layer (the peer sees RNR) and
+  resuming sends flow-on; frames already in flight while paused are buffered.
+  `write` splits bytes into chunks of at most the link's current N1 and posts
+  them to the link's I-frame queue; its future completes when the chunks are
+  queued, not when the peer acknowledges them. It does not reassemble across
+  N1 boundaries. `done` completes with an `Ax25CloseReason`:
+  `localDisconnect`, `remoteDisconnect`, `timeout`, `reset` or `linkClosed`.
+  `disconnect()` asks the peer to disconnect and waits for `done`.
 - `sendUi(to, info, {from, pid, via})` sends a connectionless UI command
-  through the same link layer path, with or without a connected session.
-  Every received UI command the modem delivers is emitted on the station's
-  `ui` stream as an `Ax25UiFrame` (`source`, `destination`, `pid`, `info`,
-  `via`), including beacons and unproto traffic addressed elsewhere.
+  through the same link layer path, with or without a connected session,
+  carrying `via` on both paths. Every received UI command the modem delivers
+  is emitted on the station's `ui` broadcast stream as an `Ax25UiFrame`
+  (`source`, `destination`, `pid`, `info`, `via`), including beacons and
+  unproto traffic addressed elsewhere; UI responses are not emitted, and
+  frames heard before a listener subscribes are not kept.
+- `station.errors` is a broadcast stream of errors raised by the modem's
+  event stream. An event error is reported there and does not close the
+  station; only the modem event stream ending does.
 - `station.close()` ends active sessions with `linkClosed`, fails a pending
   connect with `Ax25ConnectClosed`, closes the station's streams and closes
   the modem. Closing the modem under a station does the same for sessions
