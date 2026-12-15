@@ -1,0 +1,12 @@
+name: modem_host
+description: Host interface for packet modems, with a fake modem for host tests.
+version: 0.1.0
+publish_to: none
+resolution: workspace
+
+environment:
+  sdk: ^3.6.0
+
+dev_dependencies:
+  lints: ^6.0.0
+  test: ^1.25.0
