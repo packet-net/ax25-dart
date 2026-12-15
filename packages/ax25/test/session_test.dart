@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:ax25/ax25.dart';
+import 'package:ax25/ofdm_fm_tuning.dart';
 import 'package:modem_host/modem_host.dart';
 import 'package:test/test.dart';
 
@@ -850,9 +851,47 @@ void main() {
 
   test('Ax25LinkOptions.copyWith carries the tuning policy', () {
     final policy = LinkTuningPolicyStub();
+    final replacement = LinkTuningPolicyStub();
     final configured = Ax25LinkOptions(tuningPolicy: policy);
     expect(identical(configured.copyWith(acceptIncoming: true, k: 6).tuningPolicy, policy), isTrue);
-    expect(configured.copyWith(tuningPolicy: null).tuningPolicy, isNull);
+    expect(identical(configured.copyWith(tuningPolicy: replacement).tuningPolicy, replacement), isTrue);
+    expect(configured.copyWith(clearTuningPolicy: true).tuningPolicy, isNull);
+  });
+
+  test('Ax25Station selects the tuning policy through its options', () async {
+    final clock = FakeClock();
+    final fake = FakeModem(clock: clock, airtime: const Duration(milliseconds: 20));
+    final recording = _RecordingModem(fake);
+    final station = Ax25Station(
+      recording,
+      callsign: alice,
+      clock: clock,
+      options: Ax25LinkOptions(
+        t1: const Duration(seconds: 1),
+        n2: 3,
+        k: 1,
+        tuningPolicy: OfdmFmLinkTuning(),
+      ),
+    );
+    addTearDown(station.close);
+    Object? failure;
+    var settled = false;
+    final future = station.connect(bob).then<void>(
+      (_) {
+        fail('connect to an unpaired modem should not complete');
+      },
+      onError: (Object error) {
+        failure = error;
+        settled = true;
+      },
+    );
+    await pumpFor(clock, const Duration(seconds: 2), step: const Duration(milliseconds: 50));
+    final sabms = recording.sentFrames.where((frame) => frame.type == Ax25FrameType.sabm).toList();
+    expect(sabms, hasLength(1), reason: 'the selected policy gives first-contact T1=30 s, not the configured 1 s');
+    expect(settled, isFalse);
+    await station.close();
+    await future;
+    expect(failure, isA<Ax25ConnectClosed>());
   });
 }
 

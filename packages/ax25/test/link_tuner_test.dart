@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:ax25/ax25.dart';
 import 'package:ax25/ofdm_fm_tuning.dart';
 import 'package:modem_host/modem_host.dart';
 import 'package:test/test.dart';
@@ -64,12 +65,13 @@ TransmittedEvent transmitted({Duration? replyWaitUpper, double rate = 70400}) =>
       replyWaitUpper: replyWaitUpper,
     );
 
-Duration burstTimer(double replyWaitSeconds, double backBitsPerSecond) {
+LinkTuning? burstTuning(double replyWaitSeconds, double backBitsPerSecond) {
   final state = linkState(located: true, outRate: backBitsPerSecond, backRate: backBitsPerSecond);
   final replyWait = Duration(microseconds: (replyWaitSeconds * 1000000).round());
-  final update =
-      OfdmFmLinkTuning().onTransmitted(transmitted(replyWaitUpper: replyWait, rate: backBitsPerSecond), state);
-  return update!.t1!;
+  return OfdmFmLinkTuning().onTransmitted(
+    transmitted(replyWaitUpper: replyWait, rate: backBitsPerSecond),
+    state,
+  );
 }
 
 // Literal expected timers from pdn-soundmodem LinkTunerTests.cs at
@@ -168,9 +170,11 @@ void main() {
   });
 
   test('The_timer_for_the_burst_that_just_went_is_its_own_upper_wait_plus_a_full_reply_burst_and_our_decode', () {
-    expect(burstTimer(5.0, 70400), burstTimerAt70400);
-    expect(burstTimer(5.0, 250), burstTimerAt250);
-    expect(burstTimer(-1, 70400), burstTimerAtZeroWait70400, reason: 'a nonsensical figure is held at no wait');
+    expect(burstTuning(5.0, 70400)?.t1, burstTimerAt70400);
+    expect(burstTuning(5.0, 250)?.t1, burstTimerAt250);
+    expect(burstTuning(-1, 70400), isNull, reason: 'a nonsensical reply wait leaves T1 unchanged');
+    expect(burstTuning(0, 70400), isNull, reason: 'a zero reply wait leaves T1 unchanged');
+    expect(LinkTuner.timer(-1, 70400), burstTimerAtZeroWait70400, reason: 'the arithmetic is held at no wait');
     expect(() => LinkTuner.timer(5.0, 0), throwsArgumentError);
   });
 

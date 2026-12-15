@@ -158,6 +158,7 @@ final class OfdmFmLinkTuning implements LinkTuningPolicy {
       return null;
     }
     final replyWait = event.replyWaitUpper ?? latest.replyWaitUpper!;
+    if (replyWait <= Duration.zero) return null;
     final t1 = LinkTuner.timer(
       replyWait.inMicroseconds / 1000000.0,
       latest.recommendedRateBitsPerSecond!,

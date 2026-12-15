@@ -20,8 +20,6 @@ import 'subroutine_registry.dart';
 import 'timer_scheduler.dart';
 import 'transition_context.dart';
 
-const Object _unsetTuningPolicy = Object();
-
 /// Options for a per-link data-link object.
 final class Ax25LinkOptions {
   const Ax25LinkOptions({
@@ -58,6 +56,9 @@ final class Ax25LinkOptions {
   final LinkTuningPolicy? tuningPolicy;
 
   /// Returns a copy with the named fields replaced.
+  ///
+  /// A non-null [tuningPolicy] replaces the policy; [clearTuningPolicy] set
+  /// to true removes it.
   Ax25LinkOptions copyWith({
     Duration? t1,
     Duration? t2,
@@ -70,7 +71,8 @@ final class Ax25LinkOptions {
     bool? acceptIncoming,
     bool? segmenterReassembler,
     Ax25SessionQuirks? quirks,
-    Object? tuningPolicy = _unsetTuningPolicy,
+    LinkTuningPolicy? tuningPolicy,
+    bool clearTuningPolicy = false,
   }) =>
       Ax25LinkOptions(
         t1: t1 ?? this.t1,
@@ -84,8 +86,7 @@ final class Ax25LinkOptions {
         acceptIncoming: acceptIncoming ?? this.acceptIncoming,
         segmenterReassembler: segmenterReassembler ?? this.segmenterReassembler,
         quirks: quirks ?? this.quirks,
-        tuningPolicy:
-            identical(tuningPolicy, _unsetTuningPolicy) ? this.tuningPolicy : tuningPolicy as LinkTuningPolicy?,
+        tuningPolicy: clearTuningPolicy ? null : (tuningPolicy ?? this.tuningPolicy),
       );
 }
 

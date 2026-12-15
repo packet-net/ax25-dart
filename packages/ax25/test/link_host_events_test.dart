@@ -278,6 +278,281 @@ void main() {
     await modem.close();
   });
 
+  test('OfdmFmLinkTuning ignores a zero reply wait on Transmitted', () async {
+    final clock = FakeClock();
+    final modem = ManualModem(capabilities: ModemCapabilities.adaptiveModem);
+    final host = Ax25Host(modem, identity: alice, clock: clock);
+    addTearDown(host.close);
+    addTearDown(modem.close);
+    final link = host.addLink(
+      bob,
+      options: Ax25LinkOptions(
+        t1: const Duration(seconds: 6),
+        k: 2,
+        acceptIncoming: false,
+        tuningPolicy: OfdmFmLinkTuning(),
+      ),
+    );
+    link.connect(extended: false);
+    await settle();
+    modem.emit(
+      _linkState(
+        located: true,
+        outRate: 70400,
+        backRate: 70400,
+        burstRoom: 4096,
+        replyUpper: const Duration(milliseconds: 2203),
+      ),
+    );
+    await settle();
+    expect(link.context.t1vMs, 8453);
+    final tag = modem.sent.single.$1;
+    modem.emit(
+      TransmittedEvent(
+        tag: tag,
+        to: LinkAddress.fromAscii(bob.toString()),
+        burst: 1,
+        format: 0,
+        rateBitsPerSecond: 70400,
+        airtime: const Duration(milliseconds: 100),
+        time: const Duration(milliseconds: 100),
+        replyWaitUpper: Duration.zero,
+      ),
+    );
+    await settle();
+    expect(link.context.t1vMs, 8453, reason: 'zero reply wait leaves T1V unchanged');
+    expect(link.context.srtMs, 4226.5);
+    expect(link.timeRemaining('T1'), const Duration(milliseconds: 8453));
+  });
+
+  test('policy burst advice applies only when Transmitted is exact', () async {
+    for (final exact in <bool>[false, true]) {
+      final clock = FakeClock();
+      final modem = ManualModem(
+        capabilities: ModemCapabilities(adaptive: true, exactTransmitted: exact),
+      );
+      final host = Ax25Host(modem, identity: alice, clock: clock);
+      addTearDown(host.close);
+      addTearDown(modem.close);
+      final link = host.addLink(
+        bob,
+        options: Ax25LinkOptions(acceptIncoming: false, tuningPolicy: OfdmFmLinkTuning()),
+      );
+      link.connect(extended: false);
+      await settle();
+      modem.emit(
+        _linkState(
+          located: true,
+          outRate: 70400,
+          backRate: 70400,
+          burstRoom: 4096,
+          replyUpper: const Duration(milliseconds: 2203),
+        ),
+      );
+      await settle();
+      expect(link.context.t1vMs, 8453);
+      final tag = modem.sent.single.$1;
+      modem.emit(
+        TransmittedEvent(
+          tag: tag,
+          to: LinkAddress.fromAscii(bob.toString()),
+          burst: 1,
+          format: 0,
+          rateBitsPerSecond: 70400,
+          airtime: const Duration(milliseconds: 100),
+          time: const Duration(milliseconds: 100),
+          replyWaitUpper: const Duration(seconds: 5),
+        ),
+      );
+      await settle();
+      if (exact) {
+        expect(link.context.t1vMs, 11250, reason: 'exact Transmitted applies per-burst T1');
+        expect(link.timeRemaining('T1'), const Duration(milliseconds: 11250));
+      } else {
+        expect(link.context.t1vMs, 8453, reason: 'approximate Transmitted leaves T1V unchanged');
+        expect(link.timeRemaining('T1'), const Duration(milliseconds: 8453));
+      }
+    }
+  });
+
+  test('peer link burst advice applies only when Transmitted is exact', () async {
+    for (final exact in <bool>[false, true]) {
+      final clock = FakeClock();
+      final modem = ManualModem(
+        capabilities: ModemCapabilities(adaptive: true, exactTransmitted: exact),
+      );
+      final host = Ax25Host(modem, identity: alice, clock: clock);
+      addTearDown(host.close);
+      addTearDown(modem.close);
+      final alice2 = Callsign('ALICE', 2);
+      final first = host.addLink(
+        bob,
+        local: alice,
+        options: Ax25LinkOptions(acceptIncoming: false, tuningPolicy: OfdmFmLinkTuning()),
+      );
+      final peer = host.addLink(
+        bob,
+        local: alice2,
+        options: Ax25LinkOptions(acceptIncoming: false, tuningPolicy: OfdmFmLinkTuning()),
+      );
+      modem.emit(
+        _linkState(
+          located: true,
+          outRate: 70400,
+          backRate: 70400,
+          burstRoom: 4096,
+          replyUpper: const Duration(milliseconds: 2203),
+          address: bob,
+        ),
+      );
+      await settle();
+      expect(first.context.t1vMs, 8453);
+      expect(peer.context.t1vMs, 8453);
+      first.connect(extended: false);
+      await settle();
+      final tag = modem.sent.single.$1;
+      modem.emit(
+        TransmittedEvent(
+          tag: tag,
+          to: LinkAddress.fromAscii(bob.toString()),
+          burst: 1,
+          format: 0,
+          rateBitsPerSecond: 70400,
+          airtime: const Duration(milliseconds: 100),
+          time: const Duration(milliseconds: 100),
+          replyWaitUpper: const Duration(seconds: 5),
+        ),
+      );
+      await settle();
+      expect(peer.context.t1vMs, exact ? 11250 : 8453);
+    }
+  });
+
+  test('a configured link state stops policy tuning for later link states', () async {
+    final clock = FakeClock();
+    final modem = ManualModem(capabilities: ModemCapabilities.adaptiveModem);
+    final host = Ax25Host(modem, identity: alice, clock: clock);
+    addTearDown(host.close);
+    addTearDown(modem.close);
+    final link = host.addLink(
+      bob,
+      options: Ax25LinkOptions(
+        t1: const Duration(seconds: 9),
+        k: 5,
+        acceptIncoming: false,
+        tuningPolicy: OfdmFmLinkTuning(),
+      ),
+    );
+    expect(link.context.k, 1);
+    expect(link.context.t1vMs, 30000);
+    modem.emit(
+      _linkState(
+        located: true,
+        outRate: 1200,
+        backRate: 1200,
+        burstRoom: 1100,
+        replyUpper: const Duration(milliseconds: 100),
+        knowledge: LinkKnowledge.configured,
+      ),
+    );
+    await settle();
+    expect(link.context.k, 5);
+    expect(link.context.t1vMs, 9000);
+    expect(link.context.srtMs, 4500);
+    modem.emit(
+      _linkState(
+        located: true,
+        outRate: 12500,
+        backRate: 12500,
+        burstRoom: 3574,
+        replyUpper: const Duration(milliseconds: 2203),
+      ),
+    );
+    await settle();
+    expect(link.context.k, 5, reason: 'later non-configured link state is ignored');
+    expect(link.context.t1vMs, 9000);
+    expect(link.context.srtMs, 4500);
+  });
+
+  test('two links sharing one policy value have independent tuning state', () async {
+    final clock = FakeClock();
+    final modem = ManualModem(capabilities: ModemCapabilities.adaptiveModem);
+    final host = Ax25Host(modem, identity: alice, clock: clock);
+    addTearDown(host.close);
+    addTearDown(modem.close);
+    final carol = Callsign('CAROL');
+    final sharedPolicy = OfdmFmLinkTuning();
+    final sharedOptions = Ax25LinkOptions(
+      t1: const Duration(seconds: 6),
+      k: 2,
+      acceptIncoming: false,
+      tuningPolicy: sharedPolicy,
+    );
+    final bobLink = host.addLink(bob, options: sharedOptions);
+    final carolLink = host.addLink(carol, options: sharedOptions);
+    modem.emit(
+      _linkState(
+        located: true,
+        outRate: 70400,
+        backRate: 70400,
+        burstRoom: 4096,
+        replyUpper: const Duration(milliseconds: 2203),
+        address: bob,
+      ),
+    );
+    await settle();
+    expect(bobLink.context.k, 7);
+    expect(bobLink.context.t1vMs, 8453);
+    expect(carolLink.context.k, 1);
+    expect(carolLink.context.t1vMs, 30000);
+    modem.emit(
+      _linkState(
+        located: true,
+        outRate: 9600,
+        backRate: 9600,
+        burstRoom: 550,
+        replyUpper: const Duration(milliseconds: 100),
+        address: carol,
+      ),
+    );
+    await settle();
+    expect(bobLink.context.k, 7);
+    expect(bobLink.context.t1vMs, 8453);
+    expect(carolLink.context.k, 2);
+    expect(carolLink.context.t1vMs, 6350);
+    bobLink.connect(extended: false);
+    await settle();
+    final tag = modem.sent.single.$1;
+    modem.emit(
+      TransmittedEvent(
+        tag: tag,
+        to: LinkAddress.fromAscii(bob.toString()),
+        burst: 1,
+        format: 0,
+        rateBitsPerSecond: 70400,
+        airtime: const Duration(milliseconds: 100),
+        time: const Duration(milliseconds: 100),
+        replyWaitUpper: const Duration(seconds: 5),
+      ),
+    );
+    await settle();
+    expect(bobLink.context.t1vMs, 11250);
+    expect(carolLink.context.t1vMs, 6350, reason: 'bob per-burst state is not shared with carol');
+    modem.emit(
+      _linkState(
+        located: true,
+        outRate: 70400,
+        backRate: 70400,
+        burstRoom: 4096,
+        replyUpper: const Duration(milliseconds: 2203),
+        address: carol,
+      ),
+    );
+    await settle();
+    expect(carolLink.context.t1vMs, 8453, reason: 'carol has no per-burst floor from bob');
+    expect(bobLink.context.t1vMs, 11250);
+  });
+
   test('a plain configured modem keeps its configured T1 and K', () async {
     final clock = FakeClock();
     final modem = ManualModem(capabilities: ModemCapabilities.plainModem);

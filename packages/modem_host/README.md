@@ -2,7 +2,7 @@
 
 The modem-neutral host interface between a packet host and a modem, as a Dart API, plus an in-memory fake modem for host tests.
 
-The host interface replaces KISS. KISS sits behind it as a backwards-compatibility shim (`KissModem`) and is the only real backend for now; other modems will implement the host interface directly. The design currently lives at packet-net/pdn-soundmodem `docs/dev/ofdm-fm/host-interface.md` (the directory path is historical) and follows the C# `Station` API; when packet.net moves the interface to a modem-neutral package, this package will track it. It is pure Dart and works on the web. It knows nothing about AX.25.
+The host interface replaces KISS. KISS sits behind it as a backwards-compatibility shim (`KissModem`) and is the only real backend for now; other modems will implement the host interface directly. The design currently lives at packet-net/pdn-soundmodem `docs/dev/ofdm-fm/host-interface.md` and follows the C# `Station` API; when packet.net moves the interface to a modem-neutral package, this package will track it. It is pure Dart and works on the web. It knows nothing about AX.25.
 
 ## Layout
 
