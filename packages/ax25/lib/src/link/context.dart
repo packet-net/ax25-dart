@@ -207,9 +207,12 @@ final class Ax25SessionContext {
   /// The modulo-128 capability (SABME/extended arithmetic and frame coding).
   bool isExtended = false;
 
-  /// The version 2.2 flag selected by the Set Version 2.0 / 2.2 boxes. Kept
-  /// separate from [isExtended]: a mod-8 link can still be a v2.2 link with
-  /// SREJ negotiated, and the SDL guard `version_2_2` asks this flag.
+  /// The version 2.2 flag the SDL guard `version_2_2` reads. Packet.net and
+  /// ax25-ts both bind `version_2_2` to their IsExtended/isExtended flag, and
+  /// their XID negotiator assigns that from the agreed modulo; production
+  /// actions here therefore keep [version22] equal to [isExtended]. The
+  /// golden-trace harness seeds it separately from `modulo` for the ax25sdl
+  /// reference interpreter's mod-8 SREJ traces.
   bool version22 = false;
   bool srejEnabled = false;
   bool segmenterReassemblerEnabled = false;
@@ -300,7 +303,7 @@ void copyNegotiatedParameters(Ax25SessionContext from, Ax25SessionContext to) {
   to.n2 = from.n2;
   to.k = from.k;
   to.isExtended = from.isExtended;
-  to.version22 = from.version22;
+  to.version22 = from.isExtended;
   to.srejEnabled = from.srejEnabled;
   to.implicitReject = from.implicitReject;
   to.halfDuplex = from.halfDuplex;
@@ -317,7 +320,7 @@ void prepareMdlContext(Ax25SessionContext link, Ax25SessionContext mdlCtx) {
   mdlCtx.n2 = link.n2;
   mdlCtx.k = link.k;
   mdlCtx.isExtended = link.isExtended;
-  mdlCtx.version22 = link.version22;
+  mdlCtx.version22 = link.isExtended;
   mdlCtx.srejEnabled = link.srejEnabled;
   mdlCtx.implicitReject = link.implicitReject;
   mdlCtx.halfDuplex = link.halfDuplex;

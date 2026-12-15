@@ -35,6 +35,7 @@ final class SdlHooks {
     this.onSetVersion20Defaults,
     this.onDispatchFinished,
     this.onIdle,
+    this.onUnhandledEvent,
   });
 
   final void Function(Ax25Frame frame) sendFrame;
@@ -56,6 +57,10 @@ final class SdlHooks {
 
   /// Called when a driver has finished all work for a posted input.
   final void Function()? onIdle;
+
+  /// Called when the current state has no transition for an input; the input
+  /// is discarded and the dispatch record carries transitionId `unhandled`.
+  final void Function(SdlEvent event, String state)? onUnhandledEvent;
 }
 
 /// Carries the running state of one transition's action chain.

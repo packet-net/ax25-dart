@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import 'package:ax25sdl/ax25sdl.dart';
 
+import '../callsign.dart';
 import '../frame.dart';
 import 'action_dispatcher.dart';
 import 'context.dart';
@@ -283,6 +284,12 @@ final class SdlDriver {
     _currentTrigger = event;
     try {
       final rawMatch = _findMatchingTransition(page, event);
+      if (rawMatch == null) {
+        record.transitionId = 'unhandled';
+        record.stateAfter = _state;
+        hooks.onUnhandledEvent?.call(event, _state);
+        return;
+      }
       final match = kind == SdlMachineKind.dataLink ? _resolveDmDegradeMatch(rawMatch, page, event) : rawMatch;
       record.transitionId = match.id;
       final stateBefore = _state;
@@ -312,6 +319,15 @@ final class SdlDriver {
       _state = kind == SdlMachineKind.dataLink ? _resolveNextState(match) : match.next;
       record.stateAfter = _state;
 
+      if (kind == SdlMachineKind.dataLink &&
+          (event.name == Ax25Event.sabmReceived || event.name == Ax25Event.sabmeReceived) &&
+          _state == 'Connected') {
+        // Accepting an inbound SABM/SABME fixes the reply path to the
+        // reversed inbound digipeater chain; later queued I frames and
+        // timer-started enquiries must use the same path.
+        context.digipeaters = List<Callsign>.unmodifiable(event.frame?.reversePath ?? const <Callsign>[]);
+      }
+
       if (kind == SdlMachineKind.dataLink) {
         _noteConnectingUa(event, stateBefore);
         _notePeerCall(event);
@@ -324,13 +340,10 @@ final class SdlDriver {
     }
   }
 
-  TransitionSpec _findMatchingTransition(StatePage page, SdlEvent event) {
+  TransitionSpec? _findMatchingTransition(StatePage page, SdlEvent event) {
     final candidates = page.transitions.where((transition) => transition.on == event.name).toList();
     if (candidates.isEmpty) {
-      throw SdlTableException(
-        SdlTableErrorKind.noTransition,
-        'state $_state has no transition for ${event.name.canonical}',
-      );
+      return null;
     }
     final matching = <TransitionSpec>[];
     for (final transition in candidates) {

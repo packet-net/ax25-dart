@@ -66,7 +66,9 @@ exhaustively over them.
   ordinary frame to the same station is still outstanding, and an ordinary
   count is released on `Transmitted`, `Dropped` or refusal. The outstanding
   entry is registered before `modem.send`, so a synchronous `DroppedEvent` is
-  not lost.
+  not lost. A second copy of a frame whose first copy is still outstanding is
+  not handed to the modem again; it shares the original completion, as
+  pdn-soundmodem's `OfdmFmAx25Transport.Submit` does.
 - `Ax25Link` is the per-link object for the session/listener layer to wrap.
   It exposes `connect({bool? extended, List<Callsign>? digipeaters})`,
   `disconnect`, `sendData`, `sendUnitData` (both with an optional per-call
@@ -74,7 +76,17 @@ exhaustively over them.
   `mdlSignals` and `postEvent`. The digipeater path given at connect (or set
   on the context) is carried by outbound SABM/SABME and I/UI frames; replies
   to a digipeated frame use the reversed inbound path, as packet.net's
-  `ActionDispatcher.ReversedTriggerPath` and `FrameSpecExtensions` do.
+  `ActionDispatcher.ReversedTriggerPath` and `FrameSpecExtensions` do. A
+  responder accepting an inbound SABM/SABME sets its link path to that
+  frame's reverse path, so later queued I frames and T1/T3-started enquiries
+  travel back the same way.
+- Table dispatch selects the unique matching transition. An input with no
+  candidate transition in the current state is discarded, recorded with
+  `transitionId` `unhandled`, and reported through `SdlHooks.onUnhandledEvent`
+  (also exposed as `Ax25Link.onUnhandledEvent`), matching the TS runtime's
+  session driver. Only candidates with no guard match, or more than one
+  matching transition, throw the typed `SdlTableException`. Subroutine lookup
+  errors (unknown name, no matching path, ambiguous path) remain typed errors.
 - Inbound frames route by decoded AX.25 destination/source callsigns. XID
   commands and responses go to the management data link, which drives the
   XID parameter negotiation tables and applies the agreed parameters. FRMR
@@ -92,7 +104,10 @@ exhaustively over them.
 - Every timer runs on the injected `Clock`. T1 starts when `Transmitted`
   arrives for the frame that should start it, not when the frame is queued.
   A frame refused by `send` or ended in `Dropped` leaves the tables' retry
-  path to T1 (or TM201 for XID).
+  path to T1 (or TM201 for XID). While a frame is in flight (waiting for
+  `Transmitted` or `Dropped`) T1 is held under the same `4 * T1V` hold
+  ceiling as a busy channel; when the ceiling passes, T1 is armed, so a
+  modem that never reports the frame cannot freeze the link's timers.
 - `LinkTuner` is a port of packet-net/pdn-soundmodem's
   `OfdmFmStation/LinkTuner.cs` at commit
   `fa5e5ac748a0b25c5f32ff94960c2635472d5623`, with `ReplyWait.PeerDecodeFactor`
@@ -119,17 +134,21 @@ exhaustively over them.
   when the `channelBusy` capability is true) or while any receive bracket is
   open (`ReceivingEvent` to `BurstFinishedEvent`, when `receivingBracket` is
   true), on every link and for brackets from any station, as packet.net's
-  `Ax25Listener.LinkHolds` does. A busy hold episode is capped at `4 * T1V`
-  from its first hold; past that the timers run until nothing wants holding,
-  so a busy level that never clears still reaches N2. Each bracket has a
-  deadline of the burst's stated end plus 15 s (`DecodeLimit` from pdn-soundmodem's
-  `OfdmFmAx25Transport`); the latest deadline bounds all open brackets, which
-  are dropped with their holds when it passes, and a late `BurstFinishedEvent`
-  for a dropped bracket is ignored. T2 is never held or paused by a busy hold,
-  a bracket or `suspendAll`, and still fires while the channel is busy. When
-  `BurstFinishedEvent` arrives, any running T2 is cancelled and
-  `LM_SEIZE_confirm` is posted for every link so the acknowledgement goes at
-  once; this matches packet.net's `OnAdvisorBurstFinished`.
+  `Ax25Listener.LinkHolds` does. A busy-or-in-flight hold episode is capped
+  at `4 * T1V` from its first hold; past that the timers run until nothing
+  wants holding, so a busy level that never clears still reaches N2. Each
+  bracket has a deadline of the burst's stated end plus 15 s (`DecodeLimit`
+  from pdn-soundmodem's `OfdmFmAx25Transport`); the latest deadline bounds all
+  open brackets, which are dropped with their holds when it passes. The close
+  contract is exactly one `BurstFinishedEvent` per `ReceivingEvent`, in order
+  per sender, so bound-dropped slots stay in the open list until their own
+  late close consumes the stale entry (ignored by sequence) rather than
+  closing a newer bracket early; the next close matches the newer bracket.
+  T2 is never held or paused by a busy hold, a bracket or `suspendAll`, and
+  still fires while the channel is busy. When `BurstFinishedEvent` arrives,
+  any running T2 is cancelled and `LM_SEIZE_confirm` is posted for every link
+  so the acknowledgement goes at once; this matches packet.net's
+  `OnAdvisorBurstFinished`.
 - The I-frame queue is a FIFO for new data. Old retransmissions re-enter at
   the head in their own order (after any old entries already queued and ahead
   of fresh data), and a fresh frame pushed back after popping (peer busy or
@@ -149,12 +168,16 @@ decrement (issue 47) is already corrected in the current Dart tables.
 The segmenter/reassembler is not implemented in this package yet; the
 `segmentFirstCarriesL3Pid` quirk field is the hook for it.
 
-The runtime keeps the version 2.2 flag (`context.version22`, the `version_2_2`
-guard) separate from the modulo-128 flag (`context.isExtended`, `mod128`/`mod8`
-and sequence arithmetic). The Set Version 2.0 / 2.2 boxes set both together;
-modulo assignments change the modulus only. This matches the ax25sdl
-reference interpreter and lets the mod-8 SREJ golden traces run at modulo 8
-with SREJ enabled; normal link operation keeps the two flags in step.
+Packet.net and ax25-ts both bind the `version_2_2` guard directly to their
+modulo-128 flag (`IsExtended`/`isExtended`), and their XID negotiation assigns
+that flag from the agreed modulo. The Dart runtime keeps `context.version22`
+for the guard and keeps it equal to `context.isExtended` on every production
+path: the Set Version 2.0/2.2 boxes, Set Extended/Normal and modulo verbs set
+both, and MDL negotiation preparation/copy sets both from the link's modulus.
+The golden-trace harness seeds `modulo` and `version_2_2` independently to
+match the ax25sdl reference interpreter, which lets the mod-8 SREJ traces run
+at modulo 8 with SREJ enabled. There is no packet.net/ax25-ts difference to
+decide.
 
 ## Errors
 

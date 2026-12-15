@@ -19,6 +19,7 @@ final class ManagementDataLink {
     required void Function(Ax25Frame frame) sendFrame,
     required void Function(MdlSignal signal) onSignal,
     void Function()? onDispatchFinished,
+    void Function(SdlEvent event, String state)? onUnhandledEvent,
     Ax25SessionQuirks? quirks,
     Duration tm201 = const Duration(seconds: 3),
   }) : linkContext = linkContext {
@@ -33,6 +34,7 @@ final class ManagementDataLink {
       emitUpward: (_) {},
       emitMdlSignal: onSignal,
       onDispatchFinished: onDispatchFinished,
+      onUnhandledEvent: onUnhandledEvent,
     );
     driver = SdlDriver(
       kind: SdlMachineKind.managementDataLink,

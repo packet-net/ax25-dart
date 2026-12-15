@@ -195,9 +195,11 @@ final class ActionDispatcher implements SdlActionExecutor {
         return;
       case Ax25ActionVerb.setExtended:
         ctx.isExtended = true;
+        ctx.version22 = true;
         return;
       case Ax25ActionVerb.setNormal:
         ctx.isExtended = false;
+        ctx.version22 = false;
         return;
       case Ax25ActionVerb.setHalfDuplex:
         ctx.halfDuplex = true;
@@ -225,9 +227,11 @@ final class ActionDispatcher implements SdlActionExecutor {
         return;
       case Ax25ActionVerb.moduloAssign8:
         ctx.isExtended = false;
+        ctx.version22 = false;
         return;
       case Ax25ActionVerb.moduloAssign128:
         ctx.isExtended = true;
+        ctx.version22 = true;
         return;
       case Ax25ActionVerb.n1Assign2048:
         ctx.n1 = 2048;

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:ax25sdl/ax25sdl.dart';
 import 'package:modem_host/modem_host.dart';
@@ -83,6 +84,7 @@ final class Ax25Host {
   final Map<String, Ax25Link> _links = <String, Ax25Link>{};
   final List<Ax25Link> _activeLinks = <Ax25Link>[];
   final Map<int, _OutstandingSend> _outstanding = <int, _OutstandingSend>{};
+  final Map<String, _OutstandingSend> _outstandingByFrame = <String, _OutstandingSend>{};
   final Map<int, LinkAddress> _ordinaryTo = <int, LinkAddress>{};
   final Map<LinkAddress, int> _ordinaryAhead = <LinkAddress, int>{};
   int _nextTag = 1;
@@ -129,6 +131,16 @@ final class Ax25Host {
 
   bool _isOutstanding(int tag) => _outstanding.containsKey(tag);
 
+  _OutstandingSend? _takeOutstanding(int tag) {
+    final outstanding = _outstanding.remove(tag);
+    if (outstanding == null) return null;
+    if (identical(_outstandingByFrame[outstanding.key], outstanding)) {
+      _outstandingByFrame.remove(outstanding.key);
+    }
+    _releaseOrdinary(tag);
+    return outstanding;
+  }
+
   void _releaseOrdinary(int tag) {
     final to = _ordinaryTo.remove(tag);
     if (to == null) return;
@@ -141,12 +153,23 @@ final class Ax25Host {
   }
 
   void _forgetTag(int tag) {
-    _outstanding.remove(tag);
-    _releaseOrdinary(tag);
+    _takeOutstanding(tag);
   }
 
   void _sendFrameForLink(Ax25Link link, Ax25Frame frame) {
     if (_disposed) return;
+    final bytes = frame.toBytes();
+    // pdn-soundmodem OfdmFmAx25Transport.cs:589-660 (Submit) at fa5e5ac:
+    // suppress a second copy of a frame whose first copy is still outstanding,
+    // attaching it to the original completion rather than handing it to the
+    // modem again.
+    final key = base64Encode(bytes);
+    final original = _outstandingByFrame[key];
+    if (original != null) {
+      link._lastSentTag = original.tag;
+      link._onFrameSent(original.tag);
+      return;
+    }
     final tag = _nextTag++;
     link._lastSentTag = tag;
     link._onFrameSent(tag);
@@ -161,7 +184,9 @@ final class Ax25Host {
     }
     // Registered before modem.send, as OfdmFmFramePort does, so a synchronous
     // DroppedEvent for this tag is not lost.
-    _outstanding[tag] = _OutstandingSend(link, frame);
+    final entry = _OutstandingSend(link, frame, tag, key);
+    _outstanding[tag] = entry;
+    _outstandingByFrame[key] = entry;
     if (priority == SendPriority.ordinary) {
       _ordinaryTo[tag] = to;
       _ordinaryAhead[to] = (_ordinaryAhead[to] ?? 0) + 1;
@@ -169,7 +194,7 @@ final class Ax25Host {
     final SendAnswer answer;
     try {
       answer = modem.send(
-        frame.toBytes(),
+        bytes,
         to: to,
         from: from,
         protocol: 0,
@@ -189,8 +214,7 @@ final class Ax25Host {
     if (_disposed) return;
     switch (event) {
       case TransmittedEvent():
-        final outstanding = _outstanding.remove(event.tag);
-        _releaseOrdinary(event.tag);
+        final outstanding = _takeOutstanding(event.tag);
         if (outstanding == null) return;
         outstanding.link._onTransmitted(event.tag, event);
         final remoteKey = outstanding.link._remoteAddressKey;
@@ -200,8 +224,7 @@ final class Ax25Host {
           }
         }
       case DroppedEvent():
-        final outstanding = _outstanding.remove(event.tag);
-        _releaseOrdinary(event.tag);
+        final outstanding = _takeOutstanding(event.tag);
         if (outstanding == null) return;
         outstanding.link._onDropped(event.tag, event.reason);
       case ReceivedEvent():
@@ -254,6 +277,11 @@ final class Ax25Host {
   }
 
   void _closeBracket(LinkAddress? from) {
+    // The station contract is exactly one BurstFinished per Receiving, in
+    // order per sender (M0LTE.OfdmFm StationEvents.cs). Bound-dropped slots are
+    // deliberately left in place so a late close consumes its own stale slot
+    // and is ignored by sequence, instead of closing a newer bracket early
+    // (OfdmFmAx25Transport.cs:410-418 at fa5e5ac).
     final index = _openBrackets.indexWhere((bracket) => bracket.from == from);
     if (index < 0) return;
     final bracket = _openBrackets.removeAt(index);
@@ -348,6 +376,7 @@ final class Ax25Host {
     _activeLinks.clear();
     _links.clear();
     _outstanding.clear();
+    _outstandingByFrame.clear();
     _ordinaryTo.clear();
     _ordinaryAhead.clear();
     _openBrackets.clear();
@@ -362,10 +391,12 @@ final class _OpenBracket {
 }
 
 final class _OutstandingSend {
-  _OutstandingSend(this.link, this.frame);
+  _OutstandingSend(this.link, this.frame, this.tag, this.key);
 
   final Ax25Link link;
   final Ax25Frame frame;
+  final int tag;
+  final String key;
 }
 
 final class _PendingT1 {
@@ -406,6 +437,7 @@ final class Ax25Link implements LinkTimerScheduler {
       sendFrame: mdlHooks.sendFrame,
       onSignal: _onMdlSignal,
       onDispatchFinished: _onDispatchFinished,
+      onUnhandledEvent: _onDriverUnhandledEvent,
       quirks: options.quirks,
       tm201: options.tm201,
     );
@@ -421,6 +453,7 @@ final class Ax25Link implements LinkTimerScheduler {
       onLmSeizeRequest: _scheduleLmSeizeRequest,
       onDispatchFinished: _onDispatchFinished,
       onIdle: _onDriverIdle,
+      onUnhandledEvent: _onDriverUnhandledEvent,
     );
     _driver = SdlDriver(
       kind: SdlMachineKind.dataLink,
@@ -453,6 +486,10 @@ final class Ax25Link implements LinkTimerScheduler {
   final StreamController<MdlSignal> _mdlSignals = StreamController<MdlSignal>.broadcast();
   void Function(DataLinkSignal signal)? onSignal;
   void Function(MdlSignal signal)? onMdlSignal;
+
+  /// Called when an input has no transition in the current state and is
+  /// discarded (TS session-driver.ts:351-353).
+  void Function(SdlEvent event, String state)? onUnhandledEvent;
 
   int? _lastSentTag;
   _PendingT1? _pendingT1;
@@ -582,6 +619,10 @@ final class Ax25Link implements LinkTimerScheduler {
     if (!_mdlSignals.isClosed) _mdlSignals.add(signal);
   }
 
+  void _onDriverUnhandledEvent(SdlEvent event, String state) {
+    onUnhandledEvent?.call(event, state);
+  }
+
   void _onDispatchFinished() {
     _lastSentTag = null;
     if (_pendingConnectRetune) {
@@ -614,6 +655,7 @@ final class Ax25Link implements LinkTimerScheduler {
     final pending = _pendingT1;
     if (pending != null && pending.tag == tag) {
       _pendingT1 = null;
+      _applyHolds();
       _armInnerT1(Duration(milliseconds: context.t1vMs.round()), pending.onExpiry);
     }
     _driver.kick();
@@ -634,13 +676,10 @@ final class Ax25Link implements LinkTimerScheduler {
   void _onDriverIdle() {
     final pending = _pendingT1;
     if (pending == null || _disposed) return;
-    if (pending.tag == null) {
+    if (pending.tag == null || !_host._isOutstanding(pending.tag!)) {
       _pendingT1 = null;
       _lastSentTag = null;
-      _armInnerT1(Duration(milliseconds: context.t1vMs.round()), pending.onExpiry);
-    } else if (!_host._isOutstanding(pending.tag!)) {
-      _pendingT1 = null;
-      _lastSentTag = null;
+      _applyHolds();
       _armInnerT1(Duration(milliseconds: context.t1vMs.round()), pending.onExpiry);
     }
   }
@@ -650,6 +689,7 @@ final class Ax25Link implements LinkTimerScheduler {
     final pending = _pendingT1;
     if (pending != null && pending.tag == tag) {
       _pendingT1 = null;
+      _applyHolds();
       _armInnerT1(Duration(milliseconds: context.t1vMs.round()), pending.onExpiry);
     }
     _driver.kick();
@@ -717,7 +757,10 @@ final class Ax25Link implements LinkTimerScheduler {
 
   void _applyHolds() {
     if (_disposed) return;
-    final wanted = _busy;
+    // packet.net Ax25Listener.cs:313-331 LinkHolds: T1 is wanted by either
+    // busy or a frame in flight; T3 and TM201 only by busy. Everything shares
+    // the same 4*T1V ceiling from the first hold of the episode.
+    final wanted = _busy || _pendingT1 != null;
     if (!wanted) {
       _holdOverridden = false;
       _holdCeiling?.cancel();
@@ -740,6 +783,13 @@ final class Ax25Link implements LinkTimerScheduler {
     _setHeld('T1', false);
     _setHeld('T3', false);
     _setHeld('TM201', false);
+    final pending = _pendingT1;
+    if (pending != null) {
+      // A frame in flight held T1; when the ceiling passes, arm T1 now.
+      _pendingT1 = null;
+      _applyHolds();
+      _armInnerT1(Duration(milliseconds: context.t1vMs.round()), pending.onExpiry);
+    }
   }
 
   void _setHeld(String name, bool held) {
@@ -775,6 +825,7 @@ final class Ax25Link implements LinkTimerScheduler {
       final tag = _lastSentTag;
       _inner.cancel('T1');
       _pendingT1 = _PendingT1(tag, onExpiry);
+      _applyHolds();
       return;
     }
     _inner.arm(name, duration, onExpiry);
@@ -789,6 +840,7 @@ final class Ax25Link implements LinkTimerScheduler {
     if (name == 'T1') {
       _pendingT1 = null;
       _inner.cancel('T1');
+      _applyHolds();
       return;
     }
     _inner.cancel(name);
