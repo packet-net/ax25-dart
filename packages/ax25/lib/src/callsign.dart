@@ -40,6 +40,10 @@ final class Callsign {
   }
 
   /// Parse the text form `BASE` or `BASE-SSID`, or return null if invalid.
+  ///
+  /// The canonical text form omits `-0` and does not use leading zeros, so
+  /// `BASE-0` and `BASE-05` are rejected: every accepted text round-trips to
+  /// itself through [toString].
   static Callsign? tryParse(String text) {
     final dash = text.indexOf('-');
     String base;
@@ -50,6 +54,7 @@ final class Callsign {
       base = text.substring(0, dash);
       final suffix = text.substring(dash + 1);
       if (suffix.isEmpty || suffix.length > 2) return null;
+      if (suffix == '0' || (suffix.length > 1 && suffix.codeUnitAt(0) == 0x30)) return null;
       for (var i = 0; i < suffix.length; i++) {
         final code = suffix.codeUnitAt(i);
         if (code < 0x30 || code > 0x39) return null;

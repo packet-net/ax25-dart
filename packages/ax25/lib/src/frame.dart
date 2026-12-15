@@ -131,6 +131,13 @@ sealed class Ax25Frame {
   /// destination C=0 and source C=1.
   bool get isResponse => !destination.commandResponseBit && source.commandResponseBit;
 
+  /// True if the address C bits use a pre-v2.0 pattern (section 6.1.2,
+  /// Figure 6.1): both C bits clear or both C bits set. Such a frame is
+  /// neither a command nor a response.
+  bool get isPreviousVersion =>
+      (!destination.commandResponseBit && !source.commandResponseBit) ||
+      (destination.commandResponseBit && source.commandResponseBit);
+
   /// True if this is a response frame the link layer should expedite:
   /// RR, RNR, REJ, SREJ, UA or DM carrying response C bits.
   bool get isExpeditedResponse => isResponse && _expeditedResponseTypes.contains(type);
@@ -143,6 +150,17 @@ sealed class Ax25Frame {
     }
     return destination.callsign;
   }
+
+  /// Digipeater path for a reply: [digipeaters] reversed with every
+  /// has-been-repeated H bit cleared (section 3.12.5). New digipeaters
+  /// built from these callsigns start with H=0.
+  List<Callsign> get reversePath =>
+      List<Callsign>.unmodifiable(digipeaters.reversed.map((digipeater) => digipeater.callsign));
+
+  /// The same reply path as digipeater address slots, each with H clear.
+  List<Ax25Digipeater> get reverseDigipeaters => List<Ax25Digipeater>.unmodifiable(
+        digipeaters.reversed.map((digipeater) => Ax25Digipeater(digipeater.callsign)),
+      );
 
   /// Total length of [encodeFrame] output for this frame.
   int get encodedLength;
@@ -360,13 +378,25 @@ sealed class Ax25Frame {
       );
 
   /// Build a Frame Reject response (section 4.3.3.9).
+  ///
+  /// [info] must be 3 octets for modulo 8 or 5 octets for modulo 128; pass
+  /// `extended: true` for the 5-octet modulo-128 form.
   static UnnumberedFrame frmr({
     required Callsign destination,
     required Callsign source,
     required List<int> info,
     bool pollFinal = false,
+    bool extended = false,
     List<Callsign> digipeaters = const [],
   }) {
+    final expectedLength = extended ? 5 : 3;
+    if (info.length != expectedLength) {
+      throw ArgumentError.value(
+        info.length,
+        'info',
+        'FRMR information field must be $expectedLength octets for modulo ${extended ? 128 : 8}',
+      );
+    }
     final chain = _addressChain(destination, source, digipeaters, isCommand: false);
     return UnnumberedFrame(
       destination: chain.destination,
@@ -614,6 +644,11 @@ final class UnnumberedFrame extends Ax25Frame {
     if (!carriesInfo && _info.isNotEmpty) {
       throw ArgumentError('${type.mnemonic} frame does not carry an information field');
     }
+    if (type == Ax25FrameType.frmr && _info.length != 3 && _info.length != 5) {
+      throw ArgumentError(
+        'FRMR information field must be 3 octets for modulo 8 or 5 octets for modulo 128',
+      );
+    }
   }
 
   @override
@@ -646,6 +681,7 @@ Uint8List encodeFrame(Ax25Frame frame) {
     offset,
     frame.destination.callsign,
     bit7: frame.destination.commandResponseBit,
+    reservedBits: frame.destination.reservedBits,
     extensionBit: false,
   );
   offset += addressLength;
@@ -655,6 +691,7 @@ Uint8List encodeFrame(Ax25Frame frame) {
     offset,
     frame.source.callsign,
     bit7: frame.source.commandResponseBit,
+    reservedBits: frame.source.reservedBits,
     extensionBit: frame.digipeaters.isEmpty,
   );
   offset += addressLength;
@@ -666,6 +703,7 @@ Uint8List encodeFrame(Ax25Frame frame) {
       offset,
       digipeater.callsign,
       bit7: digipeater.hasBeenRepeated,
+      reservedBits: digipeater.reservedBits,
       extensionBit: i == frame.digipeaters.length - 1,
     );
     offset += addressLength;
@@ -748,7 +786,13 @@ Ax25Frame decodeFrame(List<int> input, {bool extended = false}) {
     }
     final slot = _readAddressSlot(bytes, offset, 'digipeater ${digipeaters.length + 1}');
     offset += addressLength;
-    digipeaters.add(Ax25Digipeater(slot.callsign, hasBeenRepeated: slot.bit7));
+    digipeaters.add(
+      Ax25Digipeater(
+        slot.callsign,
+        hasBeenRepeated: slot.bit7,
+        reservedBits: slot.reservedBits,
+      ),
+    );
     lastExtension = slot.extension;
   }
 
@@ -784,8 +828,16 @@ Ax25Frame decodeFrame(List<int> input, {bool extended = false}) {
     );
   }
 
-  final destination = Ax25Address(destinationSlot.callsign, commandResponseBit: destinationSlot.bit7);
-  final source = Ax25Address(sourceSlot.callsign, commandResponseBit: sourceSlot.bit7);
+  final destination = Ax25Address(
+    destinationSlot.callsign,
+    commandResponseBit: destinationSlot.bit7,
+    reservedBits: destinationSlot.reservedBits,
+  );
+  final source = Ax25Address(
+    sourceSlot.callsign,
+    commandResponseBit: sourceSlot.bit7,
+    reservedBits: sourceSlot.reservedBits,
+  );
 
   switch (type) {
     case Ax25FrameType.i:
@@ -881,6 +933,24 @@ Ax25Frame decodeFrame(List<int> input, {bool extended = false}) {
       );
 
     case Ax25FrameType.frmr:
+      final info = bytes.sublist(offset);
+      final expectedLength = extended ? 5 : 3;
+      if (info.length != expectedLength) {
+        throw Ax25DecodeException(
+          Ax25DecodeError.invalidFrmrInfoLength,
+          'FRMR information field must be $expectedLength octets for modulo ${extended ? 128 : 8}; got ${info.length}',
+          offset: offset,
+        );
+      }
+      return UnnumberedFrame(
+        destination: destination,
+        source: source,
+        digipeaters: digipeaters,
+        type: type,
+        pollFinal: (control & _pfBit) != 0,
+        info: info,
+      );
+
     case Ax25FrameType.xid:
     case Ax25FrameType.test:
       return UnnumberedFrame(
@@ -939,6 +1009,7 @@ void _writeAddressSlot(
   int offset,
   Callsign callsign, {
   required bool bit7,
+  required int reservedBits,
   required bool extensionBit,
 }) {
   final base = callsign.base;
@@ -946,10 +1017,16 @@ void _writeAddressSlot(
     final code = i < base.length ? base.codeUnitAt(i) : 0x20;
     out[offset + i] = (code << 1) & 0xff;
   }
-  out[offset + 6] = ((bit7 ? 0x80 : 0) | 0x60 | ((callsign.ssid & 0x0f) << 1) | (extensionBit ? 0x01 : 0)) & 0xff;
+  out[offset + 6] =
+      ((bit7 ? 0x80 : 0) | ((reservedBits & 0x03) << 5) | ((callsign.ssid & 0x0f) << 1) | (extensionBit ? 0x01 : 0)) &
+          0xff;
 }
 
-({bool bit7, bool extension, Callsign callsign}) _readAddressSlot(Uint8List bytes, int offset, String role) {
+({bool bit7, bool extension, int reservedBits, Callsign callsign}) _readAddressSlot(
+  Uint8List bytes,
+  int offset,
+  String role,
+) {
   if (bytes.length - offset < addressLength) {
     throw Ax25DecodeException(
       Ax25DecodeError.truncatedAddress,
@@ -961,7 +1038,15 @@ void _writeAddressSlot(
   final chars = StringBuffer();
   var afterPadding = false;
   for (var i = 0; i < 6; i++) {
-    final code = bytes[offset + i] >> 1;
+    final octet = bytes[offset + i];
+    if ((octet & 0x01) != 0) {
+      throw Ax25DecodeException(
+        Ax25DecodeError.callsignExtensionBitSet,
+        '$role address octet $i has bit 0 set; callsign characters must have bit 0 clear',
+        offset: offset + i,
+      );
+    }
+    final code = octet >> 1;
     if (code == 0x20) {
       afterPadding = true;
       continue;
@@ -997,6 +1082,7 @@ void _writeAddressSlot(
   return (
     bit7: (ssidOctet & 0x80) != 0,
     extension: (ssidOctet & 0x01) != 0,
+    reservedBits: (ssidOctet >> 5) & 0x03,
     callsign: Callsign(chars.toString(), ssid),
   );
 }

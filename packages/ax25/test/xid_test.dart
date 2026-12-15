@@ -127,6 +127,162 @@ void main() {
       expect(otherDecoded.segmenterReassembler, isTrue);
     });
 
+    test('selective reject-reject sets both reject bits and round-trips LinBPQ byte-exactly', () {
+      final info = hex('82 80 00 05 03 03 22 a4 86');
+      final decoded = decodeXid(info);
+      expect(decoded.hdlcOptionalFunctions!.reject, RejectMode.selectiveRejectReject);
+      expect(decoded.hdlcOptionalFunctions!.modulo128, isFalse);
+      expect(decoded.hdlcOptionalFunctions!.srejMultiframe, isTrue);
+      expect(toHex(encodeXid(decoded)), toHex(info));
+
+      final direct = encodeXid(
+        const XidParameters(
+          hdlcOptionalFunctions: HdlcOptionalFunctions(
+            reject: RejectMode.selectiveRejectReject,
+            modulo128: false,
+            srejMultiframe: true,
+          ),
+        ),
+      );
+      expect(toHex(direct), toHex(info));
+    });
+
+    test('window size reads the whole PV as a multi-octet big-endian number', () {
+      final info = hex('82 80 00 04 08 02 01 05');
+      final decoded = decodeXid(info);
+      expect(decoded.windowSizeRx, 0x0105);
+      expect(decoded.rawParameters[8], [0x01, 0x05]);
+      expect(decoded.invalidParameters, isEmpty);
+    });
+
+    test('window size 0 is accepted and encoded as a single zero octet', () {
+      final info = encodeXid(const XidParameters(windowSizeRx: 0));
+      expect(toHex(info), '82 80 00 03 08 01 00');
+      expect(decodeXid(info).windowSizeRx, 0);
+    });
+
+    test('every decoded parameter keeps its raw PV bytes', () {
+      final info = encodeXid(
+        const XidParameters(
+          classesOfProcedures: ClassesOfProcedures.halfDuplexDefault,
+          hdlcOptionalFunctions: HdlcOptionalFunctions(),
+          iFieldLengthRxBits: 2048,
+          windowSizeRx: 32,
+          ackTimerMillis: 3000,
+          retries: 10,
+        ),
+      );
+      final decoded = decodeXid(info);
+      expect(decoded.rawParameters[2], [0x00, 0x21]);
+      expect(decoded.rawParameters[3], [0x02, 0xa8, 0x84]);
+      expect(decoded.rawParameters[6], [0x08, 0x00]);
+      expect(decoded.rawParameters[8], [0x20]);
+      expect(decoded.rawParameters[9], [0x0b, 0xb8]);
+      expect(decoded.rawParameters[10], [0x0a]);
+      expect(decoded.rawValueOf(8), [0x20]);
+      expect(decoded.rawValueOf(0x42), isNull);
+    });
+
+    test('invalid Classes of Procedures PVs become invalid entries, not guessed values', () {
+      final cases = <String, (List<int>, XidParameterError)>{
+        'both duplex bits set': ([0x00, 0x61], XidParameterError.illegalDuplex),
+        'neither duplex bit set': ([0x00, 0x01], XidParameterError.illegalDuplex),
+        'ABM bit clear': ([0x00, 0x20], XidParameterError.requiredBitNotSet),
+        'reserved bit set': ([0x00, 0x23], XidParameterError.reservedBitSet),
+        'wrong length': ([0x21], XidParameterError.badLength),
+      };
+      for (final entry in cases.entries) {
+        final raw = entry.value.$1;
+        final info = <int>[
+          0x82,
+          0x80,
+          0x00,
+          2 + raw.length,
+          0x02,
+          raw.length,
+          ...raw,
+        ];
+        final decoded = decodeXid(info);
+        expect(decoded.classesOfProcedures, isNull, reason: entry.key);
+        expect(decoded.invalidParameters, hasLength(1), reason: entry.key);
+        final invalid = decoded.invalidParameters.single;
+        expect(invalid.pi, 0x02, reason: entry.key);
+        expect(invalid.rawValue, raw, reason: entry.key);
+        expect(invalid.error, entry.value.$2, reason: entry.key);
+        expect(decoded.rawParameters[0x02], raw, reason: entry.key);
+      }
+    });
+
+    test('invalid HDLC Optional Functions PVs become invalid entries and are preserved raw', () {
+      final cases = <String, (List<int>, XidParameterError)>{
+        'reject bits both clear': ([0x02, 0xa8, 0x80], XidParameterError.illegalRejectMode),
+        'modulo bits both clear': ([0x02, 0xa0, 0x84], XidParameterError.illegalModulo),
+        'modulo bits both set': ([0x02, 0xac, 0x84], XidParameterError.illegalModulo),
+        'reserved bit set': ([0x02, 0xa8, 0x85], XidParameterError.reservedBitSet),
+        'required bit clear': ([0x02, 0xa8, 0x04], XidParameterError.requiredBitNotSet),
+        'wrong length': ([0x02, 0xa8], XidParameterError.badLength),
+      };
+      for (final entry in cases.entries) {
+        final raw = entry.value.$1;
+        final info = <int>[
+          0x82,
+          0x80,
+          0x00,
+          2 + raw.length,
+          0x03,
+          raw.length,
+          ...raw,
+        ];
+        final decoded = decodeXid(info);
+        expect(decoded.hdlcOptionalFunctions, isNull, reason: entry.key);
+        expect(decoded.invalidParameters, hasLength(1), reason: entry.key);
+        final invalid = decoded.invalidParameters.single;
+        expect(invalid.pi, 0x03, reason: entry.key);
+        expect(invalid.rawValue, raw, reason: entry.key);
+        expect(invalid.error, entry.value.$2, reason: entry.key);
+        expect(decoded.rawParameters[0x03], raw, reason: entry.key);
+      }
+    });
+
+    test('Dire Wolf low-order-first HDLC PV is reported invalid with its raw bytes', () {
+      // Dire Wolf xid.c sends PI=3 low-order octet first: value 0x02A886 is
+      // bytes 86 a8 02 on the wire. Read high-order first it violates the
+      // fixed bit-7=1 rule (and has reserved bits set), so it must not be
+      // silently interpreted; the raw PV is kept for the link layer.
+      final info = hex('82 80 00 05 03 03 86 a8 02');
+      final decoded = decodeXid(info);
+      expect(decoded.hdlcOptionalFunctions, isNull);
+      expect(decoded.invalidParameters, hasLength(1));
+      final invalid = decoded.invalidParameters.single;
+      expect(invalid.pi, 0x03);
+      expect(invalid.rawValue, [0x86, 0xa8, 0x02]);
+      expect(invalid.error, XidParameterError.requiredBitNotSet);
+      expect(decoded.rawParameters[0x03], [0x86, 0xa8, 0x02]);
+
+      // Both low-order-first Dire Wolf PVs in one information field: neither
+      // is interpreted, both keep PI and raw bytes.
+      final both = decodeXid(hex('82 80 00 09 02 02 21 00 03 03 86 a8 02'));
+      expect(both.classesOfProcedures, isNull);
+      expect(both.hdlcOptionalFunctions, isNull);
+      expect(both.invalidParameters.map((entry) => entry.pi), [0x02, 0x03]);
+      expect(both.invalidParameters.map((entry) => entry.rawValue), [
+        [0x21, 0x00],
+        [0x86, 0xa8, 0x02],
+      ]);
+      expect(both.rawParameters[0x02], [0x21, 0x00]);
+      expect(both.rawParameters[0x03], [0x86, 0xa8, 0x02]);
+    });
+
+    test('one invalid parameter does not discard valid parameters in the same XID', () {
+      final info = hex('82 80 00 07 02 02 00 61 08 01 05');
+      final decoded = decodeXid(info);
+      expect(decoded.classesOfProcedures, isNull);
+      expect(decoded.invalidParameters.single.pi, 0x02);
+      expect(decoded.windowSizeRx, 5);
+      expect(decoded.rawParameters[0x02], [0x00, 0x61]);
+      expect(decoded.rawParameters[0x08], [0x05]);
+    });
+
     test('every HDLC Optional Functions combination round-trips', () {
       for (final reject in RejectMode.values) {
         for (final modulo128 in [true, false]) {
@@ -208,7 +364,7 @@ void main() {
       );
       final parameters = decodeXid(info);
       expect(parameters.classesOfProcedures!.halfDuplex, isTrue);
-      expect(parameters.hdlcOptionalFunctions!.reject, RejectMode.selective);
+      expect(parameters.hdlcOptionalFunctions!.reject, RejectMode.selectiveRejectReject);
       expect(parameters.hdlcOptionalFunctions!.modulo128, isFalse);
       expect(parameters.hdlcOptionalFunctions!.srejMultiframe, isTrue);
       expect(parameters.hdlcOptionalFunctions!.segmenterReassembler, isFalse);
@@ -216,6 +372,12 @@ void main() {
       expect(parameters.windowSizeRx, 7);
       expect(parameters.ackTimerMillis, isNull);
       expect(parameters.retries, isNull);
+      expect(parameters.invalidParameters, isEmpty);
+      expect(parameters.rawParameters[2], [0x00, 0x21]);
+      expect(parameters.rawParameters[3], [0x22, 0xa4, 0x86]);
+      expect(parameters.rawParameters[6], [0x08, 0x00]);
+      expect(parameters.rawParameters[8], [0x07]);
+      expect(toHex(encodeXid(parameters)), toHex(info), reason: 'LinBPQ XID re-encodes byte-exactly');
     });
 
     test('skips unrecognised and ISO-only PI values, and treats PL=0 as absent', () {
@@ -270,6 +432,18 @@ void main() {
         () => decodeXid(hex('82 80 00 03 09 03 10')),
         throwsA(
           isA<Ax25DecodeException>().having((e) => e.error, 'error', Ax25DecodeError.xidTruncatedParameter),
+        ),
+      );
+      expect(
+        () => decodeXid(hex('82 80 00 00 00')),
+        throwsA(
+          isA<Ax25DecodeException>().having((e) => e.error, 'error', Ax25DecodeError.xidTrailingOctets),
+        ),
+      );
+      expect(
+        () => decodeXid([...encodeXid(const XidParameters(retries: 3)), 0x00]),
+        throwsA(
+          isA<Ax25DecodeException>().having((e) => e.error, 'error', Ax25DecodeError.xidTrailingOctets),
         ),
       );
       expect(

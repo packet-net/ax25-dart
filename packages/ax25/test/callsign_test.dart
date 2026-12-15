@@ -16,14 +16,27 @@ void main() {
       expect(withSsid.hasSsid, isTrue);
       expect(withSsid.toString(), 'GB7RDG-15');
 
-      expect(Callsign.parse('M0LTE-0'), Callsign('M0LTE'));
       expect(Callsign('A').toString(), 'A');
       expect(Callsign('123456', 9).toString(), '123456-9');
+    });
+
+    test('canonical text round-trips for every SSID', () {
+      for (var ssid = 0; ssid <= 15; ssid++) {
+        final callsign = Callsign('M0LTE', ssid);
+        final text = callsign.toString();
+        expect(Callsign.tryParse(text), callsign, reason: text);
+        expect(Callsign.parse(text).toString(), text, reason: text);
+      }
+      expect(Callsign('M0LTE', 0).toString(), 'M0LTE');
+      expect(Callsign('M0LTE', 5).toString(), 'M0LTE-5');
     });
 
     test('rejects invalid text forms', () {
       for (final text in [
         '',
+        'M0LTE-0',
+        'M0LTE-00',
+        'M0LTE-05',
         'M0LTE-16',
         'M0LTE-',
         'M0LTE--1',

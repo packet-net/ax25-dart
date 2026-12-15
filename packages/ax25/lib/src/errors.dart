@@ -18,6 +18,10 @@ enum Ax25DecodeError {
   /// An address had no callsign characters at all.
   emptyCallsign,
 
+  /// Bit 0 of a callsign octet was set; it must be 0 because callsign
+  /// characters are shifted left by one bit (section 3.12).
+  callsignExtensionBitSet,
+
   /// The destination address had its end-of-address E bit set.
   destinationExtensionBitSet,
 
@@ -40,6 +44,10 @@ enum Ax25DecodeError {
   /// A frame type that does not carry an information field had trailing bytes.
   infoNotPermitted,
 
+  /// An FRMR information field was not 3 octets in modulo 8 or 5 octets in
+  /// modulo 128.
+  invalidFrmrInfoLength,
+
   /// An XID information field was shorter than FI, GI and GL.
   xidHeaderTruncated,
 
@@ -51,6 +59,10 @@ enum Ax25DecodeError {
 
   /// The XID Group Length claimed more bytes than the information field had.
   xidGroupLengthOverrun,
+
+  /// The XID information field had bytes after the parameter field named by
+  /// Group Length.
+  xidTrailingOctets,
 
   /// An XID parameter had no PL octet or its PV ran past the parameter field.
   xidTruncatedParameter,

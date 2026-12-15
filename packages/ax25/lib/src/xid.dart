@@ -43,6 +43,31 @@ enum RejectMode {
 
   /// Selective reject, SREJ: bit 1 clear, bit 2 set.
   selective,
+
+  /// Both REJ and SREJ bits set, written "selective reject-reject" in the
+  /// section 4.3.3.7 PI=8 paragraph and shown as "SREJ/REJ" in Figure 4.6.
+  selectiveRejectReject,
+}
+
+/// Why a decoded XID parameter PV failed validation.
+enum XidParameterError {
+  /// PL did not match the parameter's fixed length.
+  badLength,
+
+  /// A bit that must always be one was clear.
+  requiredBitNotSet,
+
+  /// A bit that must always be zero was set.
+  reservedBitSet,
+
+  /// Both reject bits were clear; one reject scheme must be selected.
+  illegalRejectMode,
+
+  /// Modulo 8 and modulo 128 were both set or both clear.
+  illegalModulo,
+
+  /// Half duplex and full duplex were both set or both clear.
+  illegalDuplex,
 }
 
 /// The XID Classes of Procedures parameter (PI=2, PL=2, 16-bit field).
@@ -77,7 +102,7 @@ final class ClassesOfProcedures {
 /// bit 1 REJ, bit 2 SREJ, bit 7 extended address (always 1), bit 10 modulo 8,
 /// bit 11 modulo 128, bit 13 TEST (always 1), bit 15 16-bit FCS (always 1),
 /// bit 17 synchronous transmit (always 1), bit 21 SREJ multiframe, bit 22
-/// segmenter/reassembler. All other bits are fixed 0.
+/// segmenter/reassembler. All other bits are fixed 0; bit 23 reserved is 0.
 ///
 /// Multi-octet fields go on the wire high-order octet first (section 3.8,
 /// Figure 4.1's bit transmission rule and the Group Length rule in section
@@ -116,10 +141,41 @@ final class HdlcOptionalFunctions {
       'srejMultiframe: $srejMultiframe, segmenter: $segmenterReassembler)';
 }
 
+/// A decoded XID parameter whose PV failed validation.
+///
+/// It carries the Parameter Identifier and raw PV octets, and no interpreted
+/// value; the matching interpreted field on [XidParameters] stays null.
+final class XidInvalidParameter {
+  XidInvalidParameter({
+    required this.pi,
+    required List<int> rawValue,
+    required this.error,
+  }) : rawValue = List<int>.unmodifiable(rawValue);
+
+  final int pi;
+
+  /// Raw PV octets from the XID information field.
+  final List<int> rawValue;
+
+  /// Why the PV failed validation.
+  final XidParameterError error;
+
+  @override
+  bool operator ==(Object other) =>
+      other is XidInvalidParameter && other.pi == pi && other.error == error && _listsEqual(other.rawValue, rawValue);
+
+  @override
+  int get hashCode => Object.hash(pi, error, Object.hashAll(rawValue));
+
+  @override
+  String toString() => 'XidInvalidParameter(pi: $pi, raw: $rawValue, error: ${error.name})';
+}
+
 /// Decoded XID negotiation parameters from section 4.3.3.7 Figure 4.5.
 ///
-/// A null field means the PI/PL/PV triple was absent from the frame, which
-/// means the currently negotiated value is retained rather than a default.
+/// A null interpreted field means the PI/PL/PV triple was absent from the
+/// frame (currently negotiated value retained) or its PV failed validation
+/// (in which case [invalidParameters] holds an entry for it).
 final class XidParameters {
   const XidParameters({
     this.classesOfProcedures,
@@ -128,6 +184,8 @@ final class XidParameters {
     this.windowSizeRx,
     this.ackTimerMillis,
     this.retries,
+    this.invalidParameters = const [],
+    this.rawParameters = const {},
   });
 
   final ClassesOfProcedures? classesOfProcedures;
@@ -145,6 +203,19 @@ final class XidParameters {
   /// PI=10, N2 retry count.
   final int? retries;
 
+  /// Parameters whose PV failed validation, carrying PI, raw PV bytes and the
+  /// validation error. Their interpreted fields above remain null.
+  final List<XidInvalidParameter> invalidParameters;
+
+  /// Raw PV octets of every decoded AX.25 parameter (PI 2, 3, 6, 8, 9, 10),
+  /// keyed by PI, including invalid ones. Unrecognised PIs and the ISO-only
+  /// Tx parameters (PI=5 and PI=7) are skipped and do not appear. This is
+  /// provenance metadata and is not compared by `==` or [hashCode].
+  final Map<int, List<int>> rawParameters;
+
+  /// Raw PV octets for [pi], or null if that PI was not present.
+  List<int>? rawValueOf(int pi) => rawParameters[pi];
+
   /// [iFieldLengthRxBits] converted to octets, or null when absent.
   int? get iFieldLengthRxOctets {
     final bits = iFieldLengthRxBits;
@@ -159,7 +230,8 @@ final class XidParameters {
       other.iFieldLengthRxBits == iFieldLengthRxBits &&
       other.windowSizeRx == windowSizeRx &&
       other.ackTimerMillis == ackTimerMillis &&
-      other.retries == retries;
+      other.retries == retries &&
+      _listsEqual(other.invalidParameters, invalidParameters);
 
   @override
   int get hashCode => Object.hash(
@@ -169,25 +241,30 @@ final class XidParameters {
         windowSizeRx,
         ackTimerMillis,
         retries,
+        Object.hashAll(invalidParameters),
       );
 
   @override
   String toString() => 'XidParameters(classes: $classesOfProcedures, hdlc: $hdlcOptionalFunctions, '
       'iFieldLengthRxBits: $iFieldLengthRxBits, windowSizeRx: $windowSizeRx, '
-      'ackTimerMillis: $ackTimerMillis, retries: $retries)';
+      'ackTimerMillis: $ackTimerMillis, retries: $retries, '
+      'invalid: $invalidParameters)';
 }
 
 /// Encode XID negotiation parameters into the information field of an XID
 /// frame (section 4.3.3.7).
 ///
 /// Emits FI=0x82, GI=0x80, the two-octet Group Length and the PI/PL/PV triples
-/// in ascending PI order. Only non-null fields are emitted. Multi-octet
-/// fields, including the 16-bit and 24-bit bit-fields and Type B numerics, are
-/// written high-order octet first (section 3.8); the Group Length puts its
-/// high-order bits in the first octet (section 4.3.3.7).
+/// in ascending PI order. Only non-null fields are emitted; decode-only
+/// metadata ([XidParameters.invalidParameters] and
+/// [XidParameters.rawParameters]) is not encoded. Multi-octet fields,
+/// including the 16-bit and 24-bit bit-fields and Type B numerics, are written
+/// high-order octet first (section 3.8); the Group Length puts its high-order
+/// bits in the first octet (section 4.3.3.7).
 ///
 /// Throws [ArgumentError] for a negative numeric value, a window size outside
-/// 0 to 127, or a parameter field longer than 65535 octets.
+/// 0 to 127, or a parameter field longer than 65535 octets. Window size 0 is
+/// accepted: Figure 4.5 gives its range as 0 to 127.
 Uint8List encodeXid(XidParameters parameters) {
   final parameterField = <int>[];
 
@@ -200,7 +277,11 @@ Uint8List encodeXid(XidParameters parameters) {
   final hdlc = parameters.hdlcOptionalFunctions;
   if (hdlc != null) {
     var field = (1 << 7) | (1 << 13) | (1 << 15) | (1 << 17);
-    field |= hdlc.reject == RejectMode.implicit ? (1 << 1) : (1 << 2);
+    field |= switch (hdlc.reject) {
+      RejectMode.implicit => 1 << 1,
+      RejectMode.selective => 1 << 2,
+      RejectMode.selectiveRejectReject => (1 << 1) | (1 << 2),
+    };
     field |= hdlc.modulo128 ? (1 << 11) : (1 << 10);
     if (hdlc.srejMultiframe) field |= 1 << 21;
     if (hdlc.segmenterReassembler) field |= 1 << 22;
@@ -255,8 +336,12 @@ Uint8List encodeXid(XidParameters parameters) {
 ///
 /// Unrecognised PIs and the ISO-only Tx parameters (PI=5 and PI=7) are skipped
 /// per section 4.3.3.7. A PL of zero leaves that parameter absent (null).
-/// Throws [Ax25DecodeException] for any malformed input; no other exception
-/// escapes this function.
+/// Invalid parameter PVs do not fail the whole XID: they appear in
+/// [XidParameters.invalidParameters] with their PI and raw PV bytes, their
+/// interpreted field stays null, and every decoded parameter's raw PV bytes
+/// are kept in [XidParameters.rawParameters]. Bytes after the Group Length
+/// parameter field are an error. Throws [Ax25DecodeException] for malformed
+/// framing; no other exception escapes this function.
 XidParameters decodeXid(List<int> input) {
   final bytes = checkedOctets(input);
   if (bytes.length < xidHeaderLength) {
@@ -290,6 +375,13 @@ XidParameters decodeXid(List<int> input) {
       offset: 2,
     );
   }
+  if (groupLength < available) {
+    throw Ax25DecodeException(
+      Ax25DecodeError.xidTrailingOctets,
+      'XID Group Length $groupLength leaves ${available - groupLength} octets after the parameter field',
+      offset: xidHeaderLength + groupLength,
+    );
+  }
   final end = xidHeaderLength + groupLength;
 
   ClassesOfProcedures? classesOfProcedures;
@@ -298,6 +390,8 @@ XidParameters decodeXid(List<int> input) {
   int? windowSizeRx;
   int? ackTimerMillis;
   int? retries;
+  final rawParameters = <int, List<int>>{};
+  final invalidParameters = <XidInvalidParameter>[];
 
   var pos = xidHeaderLength;
   while (pos < end) {
@@ -320,24 +414,79 @@ XidParameters decodeXid(List<int> input) {
     final pv = bytes.sublist(pos, pos + pl);
     pos += pl;
 
-    if (pl == 0) continue;
+    if (pl == 0) {
+      if (_isKnownXidPi(pi)) rawParameters[pi] = const [];
+      continue;
+    }
 
     switch (pi) {
       case xidPiClassesOfProcedures:
-        final field = pl >= 2 ? ((pv[0] << 8) | pv[1]) : pv[0];
-        final full = (field & (1 << 6)) != 0;
-        final half = (field & (1 << 5)) != 0;
-        classesOfProcedures = ClassesOfProcedures(halfDuplex: !(full && !half));
+        rawParameters[pi] = List<int>.unmodifiable(pv);
+        if (pl != 2) {
+          invalidParameters.add(
+            XidInvalidParameter(
+              pi: pi,
+              rawValue: pv,
+              error: XidParameterError.badLength,
+            ),
+          );
+          break;
+        }
+        final field = (pv[0] << 8) | pv[1];
+        final error = _validateClassesOfProcedures(field);
+        if (error != null) {
+          invalidParameters.add(XidInvalidParameter(pi: pi, rawValue: pv, error: error));
+          break;
+        }
+        classesOfProcedures = ClassesOfProcedures(halfDuplex: (field & (1 << 5)) != 0);
+        break;
+
       case xidPiHdlcOptionalFunctions:
-        hdlcOptionalFunctions = _decodeHdlcOptionalFunctions(pv);
+        rawParameters[pi] = List<int>.unmodifiable(pv);
+        if (pl != 3) {
+          invalidParameters.add(
+            XidInvalidParameter(
+              pi: pi,
+              rawValue: pv,
+              error: XidParameterError.badLength,
+            ),
+          );
+          break;
+        }
+        final field = (pv[0] << 16) | (pv[1] << 8) | pv[2];
+        final error = _validateHdlcOptionalFunctions(field);
+        if (error != null) {
+          invalidParameters.add(XidInvalidParameter(pi: pi, rawValue: pv, error: error));
+          break;
+        }
+        hdlcOptionalFunctions = HdlcOptionalFunctions(
+          reject: _rejectModeOf(field),
+          modulo128: (field & (1 << 11)) != 0,
+          srejMultiframe: (field & (1 << 21)) != 0,
+          segmenterReassembler: (field & (1 << 22)) != 0,
+        );
+        break;
+
       case xidPiIFieldLengthRx:
+        rawParameters[pi] = List<int>.unmodifiable(pv);
         iFieldLengthRxBits = _decodeUnsignedXid(pv);
+        break;
+
       case xidPiWindowSizeRx:
-        windowSizeRx = pv[0] & 0x7f;
+        rawParameters[pi] = List<int>.unmodifiable(pv);
+        windowSizeRx = _decodeUnsignedXid(pv);
+        break;
+
       case xidPiAckTimer:
+        rawParameters[pi] = List<int>.unmodifiable(pv);
         ackTimerMillis = _decodeUnsignedXid(pv);
+        break;
+
       case xidPiRetries:
+        rawParameters[pi] = List<int>.unmodifiable(pv);
         retries = _decodeUnsignedXid(pv);
+        break;
+
       default:
         break;
     }
@@ -350,32 +499,55 @@ XidParameters decodeXid(List<int> input) {
     windowSizeRx: windowSizeRx,
     ackTimerMillis: ackTimerMillis,
     retries: retries,
+    invalidParameters: List<XidInvalidParameter>.unmodifiable(invalidParameters),
+    rawParameters: Map<int, List<int>>.unmodifiable(rawParameters),
   );
 }
 
-HdlcOptionalFunctions _decodeHdlcOptionalFunctions(Uint8List pv) {
-  final count = pv.length < 3 ? pv.length : 3;
-  var field = 0;
-  for (var i = 0; i < count; i++) {
-    field = (field << 8) | pv[i];
-  }
+const int _copRequiredBit = 1 << 0;
+const int _copAllowed = (1 << 0) | (1 << 5) | (1 << 6);
+const int _copReserved = 0xffff ^ _copAllowed;
+
+XidParameterError? _validateClassesOfProcedures(int field) {
+  if ((field & _copRequiredBit) == 0) return XidParameterError.requiredBitNotSet;
+  if ((field & _copReserved) != 0) return XidParameterError.reservedBitSet;
+  final half = (field & (1 << 5)) != 0;
+  final full = (field & (1 << 6)) != 0;
+  if (half == full) return XidParameterError.illegalDuplex;
+  return null;
+}
+
+const int _hofRequiredOnes = (1 << 7) | (1 << 13) | (1 << 15) | (1 << 17);
+const int _hofAllowed = _hofRequiredOnes | (1 << 1) | (1 << 2) | (1 << 10) | (1 << 11) | (1 << 21) | (1 << 22);
+const int _hofReserved = 0xffffff ^ _hofAllowed;
+
+XidParameterError? _validateHdlcOptionalFunctions(int field) {
+  if ((field & _hofRequiredOnes) != _hofRequiredOnes) return XidParameterError.requiredBitNotSet;
+  if ((field & _hofReserved) != 0) return XidParameterError.reservedBitSet;
   final rej = (field & (1 << 1)) != 0;
   final srej = (field & (1 << 2)) != 0;
-  final reject = srej
-      ? RejectMode.selective
-      : rej
-          ? RejectMode.implicit
-          : RejectMode.selective;
+  if (!rej && !srej) return XidParameterError.illegalRejectMode;
   final modulo8 = (field & (1 << 10)) != 0;
   final modulo128 = (field & (1 << 11)) != 0;
-  final isModulo128 = !(modulo8 && !modulo128);
-  return HdlcOptionalFunctions(
-    reject: reject,
-    modulo128: isModulo128,
-    srejMultiframe: (field & (1 << 21)) != 0,
-    segmenterReassembler: (field & (1 << 22)) != 0,
-  );
+  if (modulo8 == modulo128) return XidParameterError.illegalModulo;
+  return null;
 }
+
+RejectMode _rejectModeOf(int field) {
+  final rej = (field & (1 << 1)) != 0;
+  final srej = (field & (1 << 2)) != 0;
+  if (rej && srej) return RejectMode.selectiveRejectReject;
+  if (rej) return RejectMode.implicit;
+  return RejectMode.selective;
+}
+
+bool _isKnownXidPi(int pi) =>
+    pi == xidPiClassesOfProcedures ||
+    pi == xidPiHdlcOptionalFunctions ||
+    pi == xidPiIFieldLengthRx ||
+    pi == xidPiWindowSizeRx ||
+    pi == xidPiAckTimer ||
+    pi == xidPiRetries;
 
 void _writeParameter(List<int> sink, int pi, List<int> pv) {
   if (pv.length > 0xff) {
@@ -414,6 +586,14 @@ int _decodeUnsignedXid(Uint8List pv) {
     value = value * 256 + octet;
   }
   return value;
+}
+
+bool _listsEqual<T>(List<T> a, List<T> b) {
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
 }
 
 String _hex2(int value) => value.toRadixString(16).padLeft(2, '0').toUpperCase();

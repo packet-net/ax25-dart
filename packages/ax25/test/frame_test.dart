@@ -281,14 +281,88 @@ void main() {
       final command = Ax25Frame.sabm(destination: _m0lte, source: _g7xyz);
       expect(command.isCommand, isTrue);
       expect(command.isResponse, isFalse);
+      expect(command.isPreviousVersion, isFalse);
       expect(command.destination.commandResponseBit, isTrue);
       expect(command.source.commandResponseBit, isFalse);
 
       final response = Ax25Frame.ua(destination: _m0lte, source: _g7xyz);
       expect(response.isCommand, isFalse);
       expect(response.isResponse, isTrue);
+      expect(response.isPreviousVersion, isFalse);
       expect(response.destination.commandResponseBit, isFalse);
       expect(response.source.commandResponseBit, isTrue);
+    });
+
+    test('isPreviousVersion recognises the v1 C-bit patterns 00 and 11', () {
+      final command = Ax25Frame.ui(destination: _m0lte, source: _g7xyz);
+      final bothZero = Uint8List.fromList(command.toBytes())..[6] &= 0x7f;
+      final zeroFrame = decodeFrame(bothZero);
+      expect(zeroFrame.isPreviousVersion, isTrue);
+      expect(zeroFrame.isCommand, isFalse);
+      expect(zeroFrame.isResponse, isFalse);
+
+      final bothOne = Uint8List.fromList(command.toBytes())..[13] |= 0x80;
+      final oneFrame = decodeFrame(bothOne);
+      expect(oneFrame.isPreviousVersion, isTrue);
+      expect(oneFrame.isCommand, isFalse);
+      expect(oneFrame.isResponse, isFalse);
+    });
+
+    test('reserved SSID bits are exposed on decode and preserved on re-encode', () {
+      final frame = Ax25Frame.ui(
+        destination: _m0lte,
+        source: _g7xyz,
+        digipeaters: [Callsign('DIGI1', 1)],
+      );
+      final wire = frame.toBytes();
+      expect((wire[6] >> 5) & 0x03, 3, reason: 'new destination defaults to R=11');
+      expect((wire[13] >> 5) & 0x03, 3, reason: 'new source defaults to R=11');
+      expect((wire[20] >> 5) & 0x03, 3, reason: 'new digipeater defaults to R=11');
+
+      wire[6] = (wire[6] & ~0x60) | (0 << 5);
+      wire[13] = (wire[13] & ~0x60) | (1 << 5);
+      wire[20] = (wire[20] & ~0x60) | (2 << 5);
+      final decoded = decodeFrame(wire);
+      expect(decoded.destination.reservedBits, 0);
+      expect(decoded.source.reservedBits, 1);
+      expect(decoded.digipeaters.single.reservedBits, 2);
+      expect(toHex(decoded.toBytes()), toHex(wire));
+
+      expect(() => Ax25Address(_m0lte, reservedBits: 4), throwsArgumentError);
+      expect(() => Ax25Digipeater(_m0lte, reservedBits: -1), throwsArgumentError);
+    });
+
+    test('rejects a callsign octet with bit 0 set', () {
+      final base = Ax25Frame.ui(destination: _m0lte, source: _g7xyz).toBytes();
+      for (var i = 0; i < 6; i++) {
+        final mutated = Uint8List.fromList(base)..[i] |= 0x01;
+        expect(
+          () => decodeFrame(mutated),
+          throwsA(
+            isA<Ax25DecodeException>().having((e) => e.error, 'error', Ax25DecodeError.callsignExtensionBitSet),
+          ),
+          reason: 'destination octet $i',
+        );
+      }
+      final sourceBit0 = Uint8List.fromList(base)..[7] |= 0x01;
+      expect(
+        () => decodeFrame(sourceBit0),
+        throwsA(
+          isA<Ax25DecodeException>().having((e) => e.error, 'error', Ax25DecodeError.callsignExtensionBitSet),
+        ),
+      );
+      final digipeaterBase = Ax25Frame.ui(
+        destination: _m0lte,
+        source: _g7xyz,
+        digipeaters: [Callsign('DIGI', 0)],
+      ).toBytes();
+      final digipeaterBit0 = Uint8List.fromList(digipeaterBase)..[14] |= 0x01;
+      expect(
+        () => decodeFrame(digipeaterBit0),
+        throwsA(
+          isA<Ax25DecodeException>().having((e) => e.error, 'error', Ax25DecodeError.callsignExtensionBitSet),
+        ),
+      );
     });
 
     test('digipeaters are padded with spaces and the E bit lands on the last slot only', () {
@@ -450,6 +524,62 @@ void main() {
       }
     });
 
+    test('FRMR information field is 3 octets in modulo 8 and 5 in modulo 128', () {
+      final mod8 = Ax25Frame.frmr(destination: _m0lte, source: _g7xyz, info: [1, 2, 3]);
+      expect(decodeFrame(mod8.toBytes()).info, [1, 2, 3]);
+      final mod128 = Ax25Frame.frmr(
+        destination: _m0lte,
+        source: _g7xyz,
+        info: [1, 2, 3, 4, 5],
+        extended: true,
+      );
+      expect(decodeFrame(mod128.toBytes(), extended: true).info, [1, 2, 3, 4, 5]);
+
+      expect(
+        () => decodeFrame(mod128.toBytes()),
+        throwsA(
+          isA<Ax25DecodeException>().having((e) => e.error, 'error', Ax25DecodeError.invalidFrmrInfoLength),
+        ),
+      );
+      expect(
+        () => decodeFrame(mod8.toBytes(), extended: true),
+        throwsA(
+          isA<Ax25DecodeException>().having((e) => e.error, 'error', Ax25DecodeError.invalidFrmrInfoLength),
+        ),
+      );
+      expect(
+        () => Ax25Frame.frmr(destination: _m0lte, source: _g7xyz, info: [1, 2]),
+        throwsArgumentError,
+      );
+      expect(
+        () => Ax25Frame.frmr(destination: _m0lte, source: _g7xyz, info: [1, 2, 3, 4]),
+        throwsArgumentError,
+      );
+      expect(
+        () => Ax25Frame.frmr(destination: _m0lte, source: _g7xyz, info: [1, 2, 3], extended: true),
+        throwsArgumentError,
+      );
+      expect(
+        () => Ax25Frame.frmr(destination: _m0lte, source: _g7xyz, info: [1, 2, 3, 4, 5]),
+        throwsArgumentError,
+      );
+
+      final address = mod8.toBytes().sublist(0, 14);
+      for (final length in [0, 2, 4, 6]) {
+        final bytes = [...address, 0x87, ...List<int>.filled(length, 0)];
+        expect(
+          () => decodeFrame(bytes),
+          throwsA(isA<Ax25DecodeException>()),
+          reason: 'FRMR length $length in modulo 8',
+        );
+        expect(
+          () => decodeFrame(bytes, extended: true),
+          throwsA(isA<Ax25DecodeException>()),
+          reason: 'FRMR length $length in modulo 128',
+        );
+      }
+    });
+
     test('decode rejects missing PID, unknown control and malformed extended S control', () {
       final addrOnly = [
         ...addressSlot('M0LTE', 0, bit7: true, extension: false),
@@ -516,6 +646,45 @@ void main() {
 
       final direct = Ax25Frame.ui(destination: _m0lte, source: _g7xyz);
       expect(direct.nextHop, _m0lte);
+    });
+
+    test('reversePath reverses repeated digipeaters with H clear', () {
+      final frame = Ax25Frame.ui(
+        destination: _m0lte,
+        source: _g7xyz,
+        digipeaters: [Callsign('DIGI1', 1), Callsign('DIGI2', 2), Callsign('DIGI3', 3)],
+      );
+      final wire = frame.toBytes();
+      for (final offset in [20, 27, 34]) {
+        wire[offset] |= 0x80;
+      }
+      final received = decodeFrame(wire);
+      expect(received.digipeaters.every((digipeater) => digipeater.hasBeenRepeated), isTrue);
+      expect(received.reversePath, [
+        Callsign('DIGI3', 3),
+        Callsign('DIGI2', 2),
+        Callsign('DIGI1', 1),
+      ]);
+      expect(received.reverseDigipeaters, [
+        Ax25Digipeater(Callsign('DIGI3', 3)),
+        Ax25Digipeater(Callsign('DIGI2', 2)),
+        Ax25Digipeater(Callsign('DIGI1', 1)),
+      ]);
+      expect(received.reverseDigipeaters.every((digipeater) => !digipeater.hasBeenRepeated), isTrue);
+
+      final reply = Ax25Frame.ui(
+        destination: received.source.callsign,
+        source: received.destination.callsign,
+        digipeaters: received.reversePath,
+      );
+      final replyDecoded = decodeFrame(reply.toBytes());
+      expect(replyDecoded.digipeaters, [
+        Ax25Digipeater(Callsign('DIGI3', 3)),
+        Ax25Digipeater(Callsign('DIGI2', 2)),
+        Ax25Digipeater(Callsign('DIGI1', 1)),
+      ]);
+      expect(replyDecoded.digipeaters.every((digipeater) => !digipeater.hasBeenRepeated), isTrue);
+      expect(Ax25Frame.sabm(destination: _m0lte, source: _g7xyz).reversePath, isEmpty);
     });
 
     test('isExpeditedResponse is true for response RR, RNR, REJ, SREJ, UA and DM only', () {
@@ -676,7 +845,7 @@ void main() {
 
       final parameters = decodeXid(frame.info);
       expect(parameters.classesOfProcedures, ClassesOfProcedures.halfDuplexDefault);
-      expect(parameters.hdlcOptionalFunctions?.reject, RejectMode.selective);
+      expect(parameters.hdlcOptionalFunctions?.reject, RejectMode.selectiveRejectReject);
       expect(parameters.hdlcOptionalFunctions?.modulo128, isFalse);
       expect(parameters.hdlcOptionalFunctions?.srejMultiframe, isTrue);
       expect(parameters.hdlcOptionalFunctions?.segmenterReassembler, isFalse);
@@ -685,6 +854,7 @@ void main() {
       expect(parameters.windowSizeRx, 7);
       expect(parameters.ackTimerMillis, isNull);
       expect(parameters.retries, isNull);
+      expect(toHex(encodeXid(parameters)), toHex(frame.info));
     });
 
     test('Dire Wolf gen_packets fixture frames (decoded from the committed WAV)', () {
@@ -709,6 +879,7 @@ void main() {
         expect(frame.source.callsign, Callsign('WB2OSZ', 15));
         expect(frame.isCommand, isFalse, reason: 'Dire Wolf sets both C bits');
         expect(frame.isResponse, isFalse);
+        expect(frame.isPreviousVersion, isTrue);
         expect(frame.pollFinal, isFalse);
         expect(frame.pid, Ax25Pid.noLayer3);
         expect(String.fromCharCodes(frame.info), ',The quick brown fox jumps over the lazy dog!  ${entry.$2}');
