@@ -5,6 +5,5 @@ environment:
 workspace:
   - packages/modem_host
   - packages/ax25
-  - packages/ax25_ble
 dev_dependencies:
   lints: ^6.0.0

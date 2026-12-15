@@ -26,18 +26,36 @@ final class BleScannedDevice {
   final List<String> serviceUuids;
 }
 
+/// A GATT characteristic and the write properties the link needs.
+final class BleGattCharacteristic {
+  const BleGattCharacteristic({
+    required this.uuid,
+    this.write = false,
+    this.writeWithoutResponse = false,
+  });
+
+  /// The characteristic UUID in lower-case 128-bit form.
+  final String uuid;
+
+  /// True when the characteristic advertises write with response.
+  final bool write;
+
+  /// True when the characteristic advertises write without response.
+  final bool writeWithoutResponse;
+}
+
 /// A GATT service and its characteristics.
 final class BleGattService {
   const BleGattService({
     required this.uuid,
-    required this.characteristicUuids,
+    required this.characteristics,
   });
 
   /// The service UUID in lower-case 128-bit form.
   final String uuid;
 
-  /// The characteristic UUIDs in lower-case 128-bit form.
-  final List<String> characteristicUuids;
+  /// The characteristics in lower-case 128-bit form.
+  final List<BleGattCharacteristic> characteristics;
 }
 
 /// A disconnection event from a connected peripheral.

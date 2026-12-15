@@ -7,9 +7,10 @@ import 'package:modem_host/modem_host.dart';
 
 import 'fake_ble.dart';
 
-Future<(TdBl1ByteLink, FakeBlePeripheral)> _connectedTd({
+Future<({TdBl1ByteLink link, FakeBlePeripheral peripheral, FakeClock clock})> _connectedTd({
   int negotiatedMtu = 23,
   Object? mtuError,
+  Duration closeTimeout = const Duration(seconds: 5),
 }) async {
   final device = FakeTdBl1Device();
   final peripheral = device.newPeripheral();
@@ -17,27 +18,35 @@ Future<(TdBl1ByteLink, FakeBlePeripheral)> _connectedTd({
   peripheral.mtuError = mtuError;
   final central = FakeBleCentral(
     scanDevices: <BleScannedDevice>[
-      const BleScannedDevice(deviceId: 'other', name: 'EL30-KIT', serviceUuids: <String>[tdBl1ServiceUuid]),
+      const BleScannedDevice(deviceId: 'other', name: 'EL30-KIT', serviceUuids: <String>[tdService]),
       tdBl1Advert,
     ],
     connections: <FakeBlePeripheral>[peripheral],
   );
-  final link = await TdBl1ByteLink.connect(central, clock: FakeClock());
-  return (link, peripheral);
+  final clock = FakeClock();
+  final link = await TdBl1ByteLink.connect(central, clock: clock, closeTimeout: closeTimeout);
+  return (link: link, peripheral: peripheral, clock: clock);
 }
 
-List<FakeWrite> _dataWrites(FakeBlePeripheral peripheral) => peripheral.writes
-    .where((FakeWrite write) => write.characteristicUuid == tdBl1TxCharacteristicUuid)
-    .toList(growable: false);
+List<FakeWrite> _dataWrites(FakeBlePeripheral peripheral) =>
+    peripheral.writes.where((FakeWrite write) => write.characteristicUuid == tdTx).toList(growable: false);
 
 void main() {
   group('TD-BL-1 connect', () {
+    test('pins the service and characteristic UUIDs', () {
+      expect(tdBl1ServiceUuid, '0000ff00-0000-1000-8000-00805f9b34fb');
+      expect(tdBl1RxCharacteristicUuid, '0000ff01-0000-1000-8000-00805f9b34fb');
+      expect(tdBl1TxCharacteristicUuid, '0000ff02-0000-1000-8000-00805f9b34fb');
+      expect(tdBl1AtReplyCharacteristicUuid, '0000ff21-0000-1000-8000-00805f9b34fb');
+      expect(tdBl1AtCommandCharacteristicUuid, '0000ff22-0000-1000-8000-00805f9b34fb');
+    });
+
     test('scans by advertised name and skips the reset when the rate already matches', () async {
       final device = FakeTdBl1Device(baudRate: 115200);
       final peripheral = device.newPeripheral();
       final central = FakeBleCentral(
         scanDevices: <BleScannedDevice>[
-          const BleScannedDevice(deviceId: 'other', name: 'EL30-KIT', serviceUuids: <String>[tdBl1ServiceUuid]),
+          const BleScannedDevice(deviceId: 'other', name: 'EL30-KIT', serviceUuids: <String>[tdService]),
           tdBl1Advert,
         ],
         connections: <FakeBlePeripheral>[peripheral],
@@ -48,21 +57,45 @@ void main() {
       expect(link, isA<TdBl1ByteLink>());
       expect(central.startScanCalls, 1);
       expect(central.scanServiceFilters.single, isEmpty);
+      expect(central.scanNamePrefixes.single, tdAdvertisedName);
       expect(central.stopScanCalls, 1);
       expect(central.connectDeviceIds, <String>[tdBl1Advert.deviceId]);
       expect(peripheral.discoverCalls, 1);
-      expect(peripheral.subscribed, <String>[tdBl1RxCharacteristicUuid, tdBl1AtReplyCharacteristicUuid]);
+      expect(peripheral.subscribed, <String>[tdRx, tdAtReply]);
       expect(peripheral.requestMtuCalls, 1);
       expect(peripheral.lastRequestedMtu, 517);
       expect(peripheral.writes, hasLength(1));
       final atWrite = peripheral.writes.single;
-      expect(atWrite.serviceUuid, tdBl1ServiceUuid);
-      expect(atWrite.characteristicUuid, tdBl1AtCommandCharacteristicUuid);
+      expect(atWrite.serviceUuid, tdService);
+      expect(atWrite.characteristicUuid, tdAtCommand);
       expect(atWrite.withResponse, isTrue);
       expect(atWrite.text, 'AT+BAUD?\r\n');
       expect(peripheral.disconnectCalls, 0);
       expect(clock.activeTimers, 0);
 
+      await link.close();
+    });
+
+    test('connects directly to a chosen device id without scanning', () async {
+      final device = FakeTdBl1Device(baudRate: 115200);
+      final peripheral = device.newPeripheral(deviceId: 'td-bl1-b');
+      final central = FakeBleCentral(
+        scanDevices: <BleScannedDevice>[
+          const BleScannedDevice(deviceId: 'td-bl1-a', name: tdAdvertisedName, serviceUuids: <String>[tdService]),
+          const BleScannedDevice(deviceId: 'td-bl1-b', name: tdAdvertisedName, serviceUuids: <String>[tdService]),
+        ],
+        connections: <FakeBlePeripheral>[peripheral],
+      );
+      final link = await TdBl1ByteLink.connect(
+        central,
+        deviceId: 'td-bl1-b',
+        clock: FakeClock(),
+      );
+
+      expect(central.startScanCalls, 0);
+      expect(central.stopScanCalls, 0);
+      expect(central.connectDeviceIds, <String>['td-bl1-b']);
+      expect(peripheral.writes.single.text, 'AT+BAUD?\r\n');
       await link.close();
     });
 
@@ -111,11 +144,12 @@ void main() {
         ]);
         expect(
           first.writes
-              .where((FakeWrite write) => write.characteristicUuid == tdBl1AtCommandCharacteristicUuid)
+              .where((FakeWrite write) => write.characteristicUuid == tdAtCommand)
               .every((FakeWrite write) => write.withResponse),
           isTrue,
         );
-        expect(second.subscribed, <String>[tdBl1RxCharacteristicUuid, tdBl1AtReplyCharacteristicUuid]);
+        expect(second.subscribed, <String>[tdRx, tdAtReply]);
+        expect(second.writes.single.characteristicUuid, tdAtCommand);
         expect(second.writes.single.text, 'AT+BAUD?\r\n');
         expect(second.writes.single.withResponse, isTrue);
         expect(first.unsubscribed, isEmpty);
@@ -167,10 +201,131 @@ void main() {
       await settle();
       await expectation;
 
-      expect(second.unsubscribed, <String>[tdBl1RxCharacteristicUuid, tdBl1AtReplyCharacteristicUuid]);
+      expect(second.unsubscribed, <String>[tdRx, tdAtReply]);
       expect(second.disconnectCalls, 1);
       expect(first.disconnectCalls, 1);
       expect(clock.activeTimers, 0);
+    });
+
+    test('a failed reconnect after reset reports the plain did-not-come-back line', () async {
+      final device = FakeTdBl1Device(baudRate: 115200);
+      final first = device.newPeripheral();
+      final central = FakeBleCentral(
+        scanDevices: <BleScannedDevice>[tdBl1Advert],
+        connections: <FakeBlePeripheral>[first],
+      );
+      final clock = FakeClock();
+      final future = TdBl1ByteLink.connect(central, baudRate: 9600, clock: clock);
+      final expectation = expectLater(
+        future,
+        throwsA(
+          isA<BleLinkException>().having(
+            (BleLinkException error) => error.message,
+            'message',
+            'TD-BL-1 did not come back after the baud change.',
+          ),
+        ),
+      );
+      await settle();
+      clock.advance(const Duration(milliseconds: 300));
+      await settle();
+      clock.advance(const Duration(seconds: 6));
+      await settle();
+      await expectation;
+
+      expect(central.connectDeviceIds, <String>[tdBl1Advert.deviceId, tdBl1Advert.deviceId]);
+      expect(first.disconnectCalls, 1);
+      expect(clock.activeTimers, 0);
+    });
+
+    test('a drop during the AT exchange is reported as a drop, not an AT timeout', () async {
+      late final FakeBlePeripheral peripheral;
+      peripheral = FakeBlePeripheral(
+        deviceId: tdBl1Advert.deviceId,
+        services: <BleGattService>[tdBl1FakeService()],
+        writeHook: (FakeBlePeripheral p, FakeWrite write) {
+          if (write.characteristicUuid == tdAtCommand) {
+            p.dropLink();
+          }
+        },
+      );
+      final central = FakeBleCentral(
+        scanDevices: <BleScannedDevice>[tdBl1Advert],
+        connections: <FakeBlePeripheral>[peripheral],
+      );
+      final clock = FakeClock();
+      final future = TdBl1ByteLink.connect(central, clock: clock);
+      await expectLater(
+        future,
+        throwsA(
+          isA<BleLinkException>().having(
+            (BleLinkException error) => error.message,
+            'message',
+            'TD-BL-1 disconnected during setup.',
+          ),
+        ),
+      );
+      await settle();
+      expect(clock.activeTimers, 0);
+      expect(peripheral.unsubscribed, <String>[tdRx, tdAtReply]);
+      expect(peripheral.disconnectCalls, 1);
+    });
+
+    test('a drop during discovery is reported as a drop and cleans up', () async {
+      final peripheral = FakeBlePeripheral(
+        deviceId: tdBl1Advert.deviceId,
+        services: <BleGattService>[tdBl1FakeService()],
+        discoverHook: (FakeBlePeripheral p) async {
+          p.dropLink();
+          await Future<void>.delayed(Duration.zero);
+        },
+      );
+      final central = FakeBleCentral(
+        scanDevices: <BleScannedDevice>[tdBl1Advert],
+        connections: <FakeBlePeripheral>[peripheral],
+      );
+      await expectLater(
+        TdBl1ByteLink.connect(central, clock: FakeClock()),
+        throwsA(
+          isA<BleLinkException>().having(
+            (BleLinkException error) => error.message,
+            'message',
+            'TD-BL-1 disconnected during setup.',
+          ),
+        ),
+      );
+      await settle();
+      expect(peripheral.subscribed, isEmpty);
+      expect(peripheral.disconnectCalls, 1);
+    });
+
+    test('buffers radio data arriving during the AT exchange until input is listened to', () async {
+      final device = FakeTdBl1Device(
+        baudRate: 115200,
+        dataOnBaudQuery: <List<int>>[
+          <int>[0x41, 0x42],
+          <int>[0x43],
+        ],
+      );
+      final peripheral = device.newPeripheral();
+      final central = FakeBleCentral(
+        scanDevices: <BleScannedDevice>[tdBl1Advert],
+        connections: <FakeBlePeripheral>[peripheral],
+      );
+      final link = await TdBl1ByteLink.connect(central, clock: FakeClock());
+      final List<List<int>> received = <List<int>>[];
+      final subscription = link.input.listen((Uint8List chunk) => received.add(chunk.toList()));
+      await settle();
+
+      expect(received, <List<int>>[
+        <int>[0x41, 0x42],
+        <int>[0x43],
+      ]);
+      peripheral.notify(tdService, tdRx, <int>[0x44]);
+      await settle();
+      expect(received.last, <int>[0x44]);
+      await subscription.cancel();
+      await link.close();
     });
 
     test('splits AT replies, strips NUL bytes and waits for the OK suffix', () async {
@@ -196,6 +351,34 @@ void main() {
       await link.close();
     });
 
+    test('a reply with OK in the middle and more text after it does not complete', () async {
+      final device = FakeTdBl1Device(
+        baudRate: 115200,
+        replyChunker: (String reply) => <List<int>>[
+          <int>[...reply.codeUnits, ...'MORE'.codeUnits],
+        ],
+      );
+      final peripheral = device.newPeripheral();
+      final central = FakeBleCentral(
+        scanDevices: <BleScannedDevice>[tdBl1Advert],
+        connections: <FakeBlePeripheral>[peripheral],
+      );
+      final clock = FakeClock();
+      final future = TdBl1ByteLink.connect(central, clock: clock);
+      final expectation = expectLater(
+        future,
+        throwsA(isA<TimeoutException>().having((TimeoutException e) => e.message, 'message', contains('3000 ms'))),
+      );
+      await settle();
+      expect(clock.activeTimers, 1);
+
+      clock.advance(const Duration(seconds: 3));
+      await settle();
+      await expectation;
+      expect(peripheral.disconnectCalls, 1);
+      expect(clock.activeTimers, 0);
+    });
+
     test('times out when a reply has no OK suffix, using the injected clock', () async {
       final device = FakeTdBl1Device(
         baudRate: 115200,
@@ -208,7 +391,10 @@ void main() {
       );
       final clock = FakeClock();
       final future = TdBl1ByteLink.connect(central, clock: clock);
-      final expectation = expectLater(future, throwsA(isA<TimeoutException>()));
+      final expectation = expectLater(
+        future,
+        throwsA(isA<TimeoutException>().having((TimeoutException e) => e.message, 'message', contains('3000 ms'))),
+      );
       await settle();
       expect(clock.activeTimers, 1);
 
@@ -222,7 +408,7 @@ void main() {
       clock.advance(const Duration(milliseconds: 1));
       await settle();
       await expectation;
-      expect(peripheral.unsubscribed, <String>[tdBl1RxCharacteristicUuid, tdBl1AtReplyCharacteristicUuid]);
+      expect(peripheral.unsubscribed, <String>[tdRx, tdAtReply]);
       expect(peripheral.disconnectCalls, 1);
       expect(clock.activeTimers, 0);
     });
@@ -240,21 +426,23 @@ void main() {
       expect(peripheral.discoverCalls, 0);
     });
 
-    test('rejects invalid durations and MTU before scanning', () {
+    test('rejects invalid durations, MTU and device id before scanning', () {
       final central = FakeBleCentral(connections: <FakeBlePeripheral>[FakeTdBl1Device().newPeripheral()]);
       expect(
         () => TdBl1ByteLink.connect(central, scanTimeout: const Duration(milliseconds: -1)),
         throwsArgumentError,
       );
+      expect(() => TdBl1ByteLink.connect(central, closeTimeout: const Duration(milliseconds: -1)), throwsArgumentError);
       expect(() => TdBl1ByteLink.connect(central, resetDelay: const Duration(milliseconds: -1)), throwsArgumentError);
       expect(() => TdBl1ByteLink.connect(central, preferredMtu: 22), throwsArgumentError);
+      expect(() => TdBl1ByteLink.connect(central, deviceId: ''), throwsArgumentError);
       expect(central.startScanCalls, 0);
     });
 
     test('scan timeout is on the injected clock and ignores wrong names', () async {
       final central = FakeBleCentral(
         scanDevices: <BleScannedDevice>[
-          const BleScannedDevice(deviceId: 'other', name: 'OTHER', serviceUuids: <String>[tdBl1ServiceUuid]),
+          const BleScannedDevice(deviceId: 'other', name: 'OTHER', serviceUuids: <String>[tdService]),
         ],
       );
       final clock = FakeClock();
@@ -263,7 +451,10 @@ void main() {
         scanTimeout: const Duration(seconds: 5),
         clock: clock,
       );
-      final expectation = expectLater(future, throwsA(isA<TimeoutException>()));
+      final expectation = expectLater(
+        future,
+        throwsA(isA<TimeoutException>().having((TimeoutException e) => e.message, 'message', contains('5000 ms'))),
+      );
       await settle();
       expect(central.startScanCalls, 1);
       expect(central.stopScanCalls, 0);
@@ -289,11 +480,11 @@ void main() {
         deviceId: tdBl1Advert.deviceId,
         services: const <BleGattService>[
           BleGattService(
-            uuid: tdBl1ServiceUuid,
-            characteristicUuids: <String>[
-              tdBl1RxCharacteristicUuid,
-              tdBl1TxCharacteristicUuid,
-              tdBl1AtReplyCharacteristicUuid,
+            uuid: tdService,
+            characteristics: <BleGattCharacteristic>[
+              BleGattCharacteristic(uuid: tdRx),
+              BleGattCharacteristic(uuid: tdTx, write: true, writeWithoutResponse: true),
+              BleGattCharacteristic(uuid: tdAtReply),
             ],
           ),
         ],
@@ -311,37 +502,26 @@ void main() {
   });
 
   group('TD-BL-1 byte link', () {
-    test('writes data to FF02 without response, chunked to 20 bytes by default', () async {
-      final (TdBl1ByteLink link, FakeBlePeripheral peripheral) = await _connectedTd();
+    test('writes data to FF02 without response, always in 20-byte chunks regardless of MTU', () async {
+      final (:link, :peripheral, :clock) = await _connectedTd(negotiatedMtu: 517);
       final bytes = List<int>.generate(50, (int index) => index);
       await link.write(bytes);
 
-      final atWrite = peripheral.writes.firstWhere(
-        (FakeWrite write) => write.characteristicUuid == tdBl1AtCommandCharacteristicUuid,
-      );
+      final atWrite = peripheral.writes.firstWhere((FakeWrite write) => write.characteristicUuid == tdAtCommand);
       expect(atWrite.withResponse, isTrue);
-      final data = _dataWrites(peripheral);
+      final data =
+          peripheral.writes.where((FakeWrite write) => write.characteristicUuid == tdTx).toList(growable: false);
       expect(data.map((FakeWrite write) => write.data.length).toList(), <int>[20, 20, 10]);
       expect(data.every((FakeWrite write) => write.withResponse == false), isTrue);
-      expect(data.every((FakeWrite write) => write.serviceUuid == tdBl1ServiceUuid), isTrue);
+      expect(data.every((FakeWrite write) => write.serviceUuid == tdService), isTrue);
       expect(data.expand((FakeWrite write) => write.data).toList(), bytes);
-      await link.close();
-    });
-
-    test('uses the negotiated payload size for chunks', () async {
-      final (TdBl1ByteLink link, FakeBlePeripheral peripheral) = await _connectedTd(negotiatedMtu: 128);
-      await link.write(List<int>.generate(260, (int index) => index & 0xFF));
-
-      final data = _dataWrites(peripheral);
-      expect(data.map((FakeWrite write) => write.data.length).toList(), <int>[125, 125, 10]);
       expect(peripheral.lastRequestedMtu, 517);
+      expect(clock.activeTimers, 0);
       await link.close();
     });
 
     test('MTU request failure falls back to 20-byte chunks', () async {
-      final (TdBl1ByteLink link, FakeBlePeripheral peripheral) = await _connectedTd(
-        mtuError: UnsupportedError('MTU unsupported'),
-      );
+      final (:link, :peripheral, :clock) = await _connectedTd(mtuError: UnsupportedError('MTU unsupported'));
       await link.write(List<int>.generate(45, (int index) => index));
 
       expect(peripheral.requestMtuCalls, 1);
@@ -350,7 +530,7 @@ void main() {
     });
 
     test('serialises writes in order and waits for each chunk', () async {
-      final (TdBl1ByteLink link, FakeBlePeripheral peripheral) = await _connectedTd();
+      final (:link, :peripheral, :clock) = await _connectedTd();
       peripheral.writes.clear();
       peripheral.holdWrites = true;
 
@@ -399,14 +579,14 @@ void main() {
     });
 
     test('FF01 notifications feed input and FF21 replies stay off the byte stream', () async {
-      final (TdBl1ByteLink link, FakeBlePeripheral peripheral) = await _connectedTd();
+      final (:link, :peripheral, :clock) = await _connectedTd();
       final List<List<int>> received = <List<int>>[];
       final StreamSubscription<Uint8List> subscription = link.input.listen(
         (Uint8List chunk) => received.add(chunk.toList()),
       );
-      peripheral.notify(tdBl1ServiceUuid, tdBl1RxCharacteristicUuid, <int>[1, 2, 3]);
-      peripheral.notify(tdBl1ServiceUuid, tdBl1AtReplyCharacteristicUuid, <int>[65, 66]);
-      peripheral.notify(tdBl1ServiceUuid, tdBl1RxCharacteristicUuid, <int>[4]);
+      peripheral.notify(tdService, tdRx, <int>[1, 2, 3]);
+      peripheral.notify(tdService, tdAtReply, <int>[65, 66]);
+      peripheral.notify(tdService, tdRx, <int>[4]);
       await settle();
 
       expect(received, <List<int>>[
@@ -417,8 +597,8 @@ void main() {
       await link.close();
     });
 
-    test('reports link loss once, closes input and makes writes fail', () async {
-      final (TdBl1ByteLink link, FakeBlePeripheral peripheral) = await _connectedTd();
+    test('reports link loss once, releases the peripheral, closes input and makes writes fail', () async {
+      final (:link, :peripheral, :clock) = await _connectedTd();
       final Completer<void> inputDone = Completer<void>();
       link.input.listen((_) {}, onDone: () => inputDone.complete());
       var closedCount = 0;
@@ -432,15 +612,18 @@ void main() {
       await settle();
 
       expect(closedCount, 1);
+      expect(peripheral.unsubscribed, <String>[tdRx, tdAtReply]);
+      expect(peripheral.disconnectCalls, 1);
       await expectLater(link.write(<int>[1]), throwsA(isA<StateError>()));
       await link.close();
       await link.close();
       await settle();
       expect(closedCount, 1);
+      expect(peripheral.disconnectCalls, 1);
     });
 
     test('close unsubscribes, disconnects, closes input, waits for accepted writes and is idempotent', () async {
-      final (TdBl1ByteLink link, FakeBlePeripheral peripheral) = await _connectedTd();
+      final (:link, :peripheral, :clock) = await _connectedTd();
       final Completer<void> inputDone = Completer<void>();
       link.input.listen((_) {}, onDone: () => inputDone.complete());
       var closedCount = 0;
@@ -463,6 +646,7 @@ void main() {
       expect(closedCount, 0);
       expect(peripheral.unsubscribed, isEmpty);
       expect(peripheral.disconnectCalls, 0);
+      expect(clock.activeTimers, 1);
 
       peripheral.releaseNextWrite();
       await settle();
@@ -478,22 +662,107 @@ void main() {
       expect(close1Done, isTrue);
       expect(close2Done, isTrue);
       expect(closedCount, 1);
-      expect(peripheral.unsubscribed, <String>[tdBl1RxCharacteristicUuid, tdBl1AtReplyCharacteristicUuid]);
+      expect(peripheral.unsubscribed, <String>[tdRx, tdAtReply]);
       expect(peripheral.disconnectCalls, 1);
+      expect(clock.activeTimers, 0);
       final tail = peripheral.lifecycle.sublist(peripheral.lifecycle.length - 3);
-      expect(tail, <String>[
-        'unsubscribe:$tdBl1RxCharacteristicUuid',
-        'unsubscribe:$tdBl1AtReplyCharacteristicUuid',
-        'disconnect',
-      ]);
+      expect(tail, <String>['unsubscribe:$tdRx', 'unsubscribe:$tdAtReply', 'disconnect']);
       await expectLater(link.write(<int>[7]), throwsA(isA<StateError>()));
       await link.close();
       expect(peripheral.disconnectCalls, 1);
       expect(closedCount, 1);
     });
 
+    test('close times out on the injected clock, fails pending writes and tears down', () async {
+      final (:link, :peripheral, :clock) = await _connectedTd(closeTimeout: const Duration(seconds: 5));
+      final Completer<void> inputDone = Completer<void>();
+      link.input.listen((_) {}, onDone: () => inputDone.complete());
+      var closedCount = 0;
+      unawaited(link.closed.then((_) => closedCount++));
+      await settle();
+      peripheral.writes.clear();
+      peripheral.holdWrites = true;
+
+      final first = link.write(List<int>.generate(25, (int index) => index));
+      final second = link.write(<int>[100, 101]);
+      final firstExpectation = expectLater(
+        first,
+        throwsA(
+          isA<TimeoutException>().having((TimeoutException e) => e.message, 'message', contains('5000 ms')),
+        ),
+      );
+      final secondExpectation = expectLater(second, throwsA(isA<TimeoutException>()));
+      await settle();
+      expect(peripheral.heldWriteCount, 1);
+
+      var closeDone = false;
+      final closeFuture = link.close().then((_) => closeDone = true);
+      await settle();
+      expect(closeDone, isFalse);
+      expect(closedCount, 0);
+      expect(clock.activeTimers, 1);
+
+      clock.advance(const Duration(seconds: 5) - const Duration(milliseconds: 1));
+      await settle();
+      expect(closeDone, isFalse);
+      expect(closedCount, 0);
+      expect(clock.activeTimers, 1);
+
+      clock.advance(const Duration(milliseconds: 1));
+      await settle();
+      await closeFuture;
+      await firstExpectation;
+      await secondExpectation;
+      await inputDone.future;
+      await settle();
+
+      expect(closeDone, isTrue);
+      expect(closedCount, 1);
+      expect(peripheral.unsubscribed, <String>[tdRx, tdAtReply]);
+      expect(peripheral.disconnectCalls, 1);
+      expect(clock.activeTimers, 0);
+      await expectLater(link.write(<int>[1]), throwsA(isA<StateError>()));
+    });
+
+    test('a disconnect during close finishes the close even when a write never completes', () async {
+      final (:link, :peripheral, :clock) = await _connectedTd();
+      final Completer<void> inputDone = Completer<void>();
+      link.input.listen((_) {}, onDone: () => inputDone.complete());
+      var closedCount = 0;
+      unawaited(link.closed.then((_) => closedCount++));
+      await settle();
+      peripheral.writes.clear();
+      peripheral.holdWrites = true;
+      peripheral.failHeldWritesOnDrop = false;
+      peripheral.failHeldWritesOnDisconnect = false;
+
+      final write = link.write(List<int>.generate(25, (int index) => index));
+      final writeExpectation = expectLater(write, throwsA(isA<StateError>()));
+      await settle();
+      expect(peripheral.heldWriteCount, 1);
+
+      var closeDone = false;
+      final closeFuture = link.close().then((_) => closeDone = true);
+      await settle();
+      expect(closeDone, isFalse);
+      expect(clock.activeTimers, 1);
+
+      peripheral.dropLink();
+      await settle();
+      await closeFuture;
+      await writeExpectation;
+      await inputDone.future;
+      await settle();
+
+      expect(closeDone, isTrue);
+      expect(closedCount, 1);
+      expect(peripheral.unsubscribed, <String>[tdRx, tdAtReply]);
+      expect(peripheral.disconnectCalls, 1);
+      expect(clock.activeTimers, 0);
+    });
+
     test('a failed write throws, closes the link once and releases the peripheral', () async {
-      final (TdBl1ByteLink link, FakeBlePeripheral peripheral) = await _connectedTd();
+      final (:link, :peripheral, :clock) = await _connectedTd();
       final Completer<void> inputDone = Completer<void>();
       link.input.listen((_) {}, onDone: () => inputDone.complete());
       var closedCount = 0;
@@ -507,7 +776,7 @@ void main() {
       await settle();
 
       expect(closedCount, 1);
-      expect(peripheral.unsubscribed, <String>[tdBl1RxCharacteristicUuid, tdBl1AtReplyCharacteristicUuid]);
+      expect(peripheral.unsubscribed, <String>[tdRx, tdAtReply]);
       expect(peripheral.disconnectCalls, 1);
       await expectLater(link.write(<int>[4]), throwsA(isA<StateError>()));
       await link.close();

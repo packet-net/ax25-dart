@@ -26,11 +26,15 @@ const String kissBleTxCharacteristicUuid = '00000002-ba2a-46c9-ae49-01b0961f68bb
 /// The link scans for a peripheral advertising [kissBleServiceUuid], connects,
 /// discovers that service, subscribes to the RX characteristic for incoming
 /// KISS bytes and writes outgoing bytes to the TX characteristic in chunks of
-/// the negotiated ATT payload (20 bytes by default).
+/// the negotiated ATT payload (20 bytes by default, capped at the 512-byte ATT
+/// value limit).
 ///
-/// Writes use write with response by default, as the BLE-KISS API describes
-/// the TX characteristic ("Write KISS data, response"). Pass
-/// `writeWithResponse: false` for a device that wants write without response.
+/// The BLE-KISS API specification labels the TX characteristic "Write KISS
+/// data, response", while Mobilinkd's `iosTncConfig` comments it "(Property =
+/// Write without response)" and its `BleWriteQueue` writes with
+/// `.withoutResponse`; TNC3/TNC4 firmware advertises both write modes. This
+/// link uses write without response when the TX characteristic advertises that
+/// property, and write with response otherwise.
 final class KissBleByteLink extends BleByteLinkBase {
   KissBleByteLink._({
     required super.peripheral,
@@ -40,29 +44,34 @@ final class KissBleByteLink extends BleByteLinkBase {
     required super.subscribedCharacteristics,
     required super.chunkSize,
     required super.writeWithResponse,
+    required super.clock,
+    required super.closeTimeout,
+    required super.disposeData,
   });
 
   /// Scans, connects and discovers the KISS-over-BLE service.
   ///
-  /// Throws [ArgumentError] for an invalid duration or MTU, [TimeoutException]
-  /// if no device is seen before [scanTimeout], and [BleLinkException] if the
-  /// service or one of its characteristics is missing.
+  /// Throws [ArgumentError] for an invalid duration or MTU,
+  /// [TimeoutException] if no device is seen before [scanTimeout],
+  /// [BleLinkException] if the service or a characteristic is missing or the
+  /// link drops during setup.
   static Future<KissBleByteLink> connect(
     BleBackend central, {
-    bool writeWithResponse = true,
     Duration scanTimeout = const Duration(seconds: 10),
     Duration connectTimeout = const Duration(seconds: 10),
+    Duration closeTimeout = const Duration(seconds: 5),
     int preferredMtu = 517,
     Clock? clock,
   }) {
     _validateDuration(scanTimeout, 'scanTimeout');
     _validateDuration(connectTimeout, 'connectTimeout');
+    _validateDuration(closeTimeout, 'closeTimeout');
     _validateMtu(preferredMtu);
     return _connectKiss(
       central,
-      writeWithResponse: writeWithResponse,
       scanTimeout: scanTimeout,
       connectTimeout: connectTimeout,
+      closeTimeout: closeTimeout,
       preferredMtu: preferredMtu,
       clock: clock ?? SystemClock(),
     );
@@ -71,9 +80,9 @@ final class KissBleByteLink extends BleByteLinkBase {
 
 Future<KissBleByteLink> _connectKiss(
   BleBackend central, {
-  required bool writeWithResponse,
   required Duration scanTimeout,
   required Duration connectTimeout,
+  required Duration closeTimeout,
   required int preferredMtu,
   required Clock clock,
 }) async {
@@ -86,32 +95,53 @@ Future<KissBleByteLink> _connectKiss(
     what: 'KISS-over-BLE device',
   );
   final peripheral = await central.connect(device.deviceId, timeout: connectTimeout);
+  final watch = _SetupWatch(peripheral, 'KISS over BLE');
   final subscribed = <String>[];
+  _DataBuffer? data;
   try {
     final services = await peripheral.discoverServices();
+    watch.check();
     final service = _requireService(services, kissBleServiceUuid, 'KISS over BLE');
-    _requireCharacteristic(service, kissBleTxCharacteristicUuid, 'KISS over BLE data out');
+    final txCharacteristic = _requireCharacteristic(service, kissBleTxCharacteristicUuid, 'KISS over BLE data out');
     _requireCharacteristic(service, kissBleRxCharacteristicUuid, 'KISS over BLE data in');
-    final dataStream = await peripheral.subscribeNotifications(kissBleServiceUuid, kissBleRxCharacteristicUuid);
+    final rawData = await peripheral.subscribeNotifications(kissBleServiceUuid, kissBleRxCharacteristicUuid);
     subscribed.add(kissBleRxCharacteristicUuid);
+    watch.check();
+    data = _DataBuffer(rawData);
     var payloadSize = _defaultPayload;
     try {
       final mtu = await peripheral.requestMtu(preferredMtu);
       payloadSize = _payloadForMtu(mtu);
     } catch (_) {
+      if (watch.hasDropped) {
+        throw watch.dropException;
+      }
       payloadSize = _defaultPayload;
     }
-    return KissBleByteLink._(
+    watch.check();
+    final link = KissBleByteLink._(
       peripheral: peripheral,
       serviceUuid: kissBleServiceUuid,
       txCharacteristicUuid: kissBleTxCharacteristicUuid,
-      dataStream: dataStream,
+      dataStream: data.stream,
       subscribedCharacteristics: subscribed,
       chunkSize: payloadSize,
-      writeWithResponse: writeWithResponse,
+      writeWithResponse: !txCharacteristic.writeWithoutResponse,
+      clock: clock,
+      closeTimeout: closeTimeout,
+      disposeData: data.dispose,
     );
+    unawaited(watch.dispose());
+    return link;
   } catch (_) {
+    await watch.dispose();
+    if (data != null) {
+      await data.dispose();
+    }
     await _disconnectPeripheral(peripheral, kissBleServiceUuid, subscribed);
+    if (watch.hasDropped) {
+      throw watch.dropException;
+    }
     rethrow;
   }
 }

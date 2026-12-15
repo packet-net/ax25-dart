@@ -4,8 +4,8 @@ part of 'ble_links.dart';
 ///
 /// The link exposes a single-subscription input stream, serialises writes
 /// through a promise chain (the `TcpByteLink` model), chunks each write to the
-/// negotiated ATT payload, reports link loss once through [closed], and makes
-/// [close] idempotent.
+/// configured payload, reports link loss once through [closed], bounds [close]
+/// with `closeTimeout` on the injected clock, and makes [close] idempotent.
 abstract class BleByteLinkBase implements ByteLink {
   BleByteLinkBase({
     required BlePeripheral peripheral,
@@ -15,12 +15,18 @@ abstract class BleByteLinkBase implements ByteLink {
     required List<String> subscribedCharacteristics,
     required int chunkSize,
     required bool writeWithResponse,
+    required Clock clock,
+    required Duration closeTimeout,
+    Future<void> Function()? disposeData,
   })  : _peripheral = peripheral,
         _serviceUuid = serviceUuid,
         _txCharacteristicUuid = txCharacteristicUuid,
         _subscribedCharacteristics = List<String>.unmodifiable(subscribedCharacteristics),
         _chunkSize = chunkSize,
-        _writeWithResponse = writeWithResponse {
+        _writeWithResponse = writeWithResponse,
+        _clock = clock,
+        _closeTimeout = closeTimeout,
+        _disposeData = disposeData {
     _dataSubscription = dataStream.listen(
       _onData,
       onError: _onDataError,
@@ -39,15 +45,19 @@ abstract class BleByteLinkBase implements ByteLink {
   final List<String> _subscribedCharacteristics;
   final int _chunkSize;
   final bool _writeWithResponse;
+  final Clock _clock;
+  final Duration _closeTimeout;
+  final Future<void> Function()? _disposeData;
 
   final StreamController<Uint8List> _input = StreamController<Uint8List>();
   final Completer<void> _closedCompleter = Completer<void>();
   late final StreamSubscription<Uint8List> _dataSubscription;
   late final StreamSubscription<BleDisconnectEvent> _disconnectSubscription;
 
+  final Set<Completer<void>> _pendingWrites = <Completer<void>>{};
   Future<void> _writeTail = Future<void>.value();
   Future<void>? _releaseFuture;
-  Completer<void>? _activeWrite;
+  ClockTimer? _closeTimer;
   bool _closed = false;
   bool _closing = false;
 
@@ -64,17 +74,17 @@ abstract class BleByteLinkBase implements ByteLink {
     }
     final bytes = Uint8List.fromList(data);
     final completer = Completer<void>();
+    _pendingWrites.add(completer);
     final previous = _writeTail;
     _writeTail = previous.then<void>((_) async {
-      if (_closed) {
-        _completeWriteError(completer, StateError('The byte link is closed.'));
+      if (_closed || completer.isCompleted) {
+        _failWrite(completer, StateError('The byte link is closed.'));
         return;
       }
-      _activeWrite = completer;
       try {
         for (var offset = 0; offset < bytes.length; offset += _chunkSize) {
-          if (_closed) {
-            _completeWriteError(completer, StateError('The byte link is closed.'));
+          if (_closed || completer.isCompleted) {
+            _failWrite(completer, StateError('The byte link is closed.'));
             return;
           }
           final end = offset + _chunkSize < bytes.length ? offset + _chunkSize : bytes.length;
@@ -87,32 +97,38 @@ abstract class BleByteLinkBase implements ByteLink {
           );
         }
         if (_closed) {
-          _completeWriteError(completer, StateError('The byte link is closed.'));
+          _failWrite(completer, StateError('The byte link is closed.'));
           return;
         }
-        if (!completer.isCompleted) {
-          completer.complete();
-        }
+        _completeWrite(completer);
       } catch (error, stackTrace) {
-        if (!completer.isCompleted) {
-          completer.completeError(error, stackTrace);
-        }
+        _failWrite(completer, error, stackTrace);
         if (!_closed) {
           _finishClosed();
-          unawaited(_release());
-        }
-      } finally {
-        if (identical(_activeWrite, completer)) {
-          _activeWrite = null;
         }
       }
     });
     return completer.future;
   }
 
-  void _completeWriteError(Completer<void> completer, Object error) {
-    if (!completer.isCompleted) {
-      completer.completeError(error);
+  void _completeWrite(Completer<void> completer) {
+    if (_pendingWrites.remove(completer) && !completer.isCompleted) {
+      completer.complete();
+    }
+  }
+
+  void _failWrite(Completer<void> completer, Object error, [StackTrace? stackTrace]) {
+    if (_pendingWrites.remove(completer) && !completer.isCompleted) {
+      completer.completeError(error, stackTrace);
+    }
+  }
+
+  void _failPendingWrites(Object error) {
+    final stackTrace = StackTrace.current;
+    for (final completer in _pendingWrites.toList()) {
+      if (_pendingWrites.remove(completer) && !completer.isCompleted) {
+        completer.completeError(error, stackTrace);
+      }
     }
   }
 
@@ -131,14 +147,14 @@ abstract class BleByteLinkBase implements ByteLink {
   }
 
   void _onDisconnect(BleDisconnectEvent event) {
-    if (_closing || _closed) {
+    if (_closed) {
       return;
     }
     _finishClosed();
   }
 
   void _onRemoteClosed() {
-    if (_closing || _closed) {
+    if (_closed) {
       return;
     }
     _finishClosed();
@@ -169,23 +185,33 @@ abstract class BleByteLinkBase implements ByteLink {
     }
   }
 
+  void _disposeBufferedData() {
+    final disposeData = _disposeData;
+    if (disposeData == null) {
+      return;
+    }
+    unawaited(disposeData().then<void>((_) {}, onError: (Object _, StackTrace __) {}));
+  }
+
   void _finishClosed() {
     if (_closed) {
       return;
     }
     _closed = true;
-    final active = _activeWrite;
-    if (active != null && !active.isCompleted) {
-      active.completeError(StateError('The byte link is closed.'));
-    }
+    final timer = _closeTimer;
+    _closeTimer = null;
+    timer?.cancel();
+    _failPendingWrites(StateError('The byte link is closed.'));
     unawaited(_dataSubscription.cancel().then<void>((_) {}, onError: (Object _, StackTrace __) {}));
     unawaited(_disconnectSubscription.cancel().then<void>((_) {}, onError: (Object _, StackTrace __) {}));
+    _disposeBufferedData();
     if (!_input.isClosed) {
       unawaited(_input.close());
     }
     if (!_closedCompleter.isCompleted) {
       _closedCompleter.complete();
     }
+    unawaited(_release());
   }
 
   @override
@@ -199,18 +225,34 @@ abstract class BleByteLinkBase implements ByteLink {
       return;
     }
     _closing = true;
-    // Let every write accepted before close finish (or fail) in order.
-    await _writeTail;
-    if (_closed) {
-      final release = _releaseFuture;
-      if (release != null) {
-        await release;
+    final timeoutError = TimeoutException(
+      'Close timed out after ${_closeTimeout.inMilliseconds} ms; pending writes failed.',
+      _closeTimeout,
+    );
+    _closeTimer = _clock.schedule(_closeTimeout, () {
+      if (_closed) {
+        return;
       }
-      await _closedCompleter.future;
+      _failPendingWrites(timeoutError);
+      _finishClosed();
+    });
+    unawaited(_finishClose());
+    await _closedCompleter.future;
+  }
+
+  Future<void> _finishClose() async {
+    try {
+      await _writeTail;
+    } catch (_) {
+      // A failed write already closed the link.
+    }
+    if (_closed) {
       return;
     }
     await _release();
+    if (_closed) {
+      return;
+    }
     _finishClosed();
-    await _closedCompleter.future;
   }
 }

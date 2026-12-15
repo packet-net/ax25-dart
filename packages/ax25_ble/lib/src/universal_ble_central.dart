@@ -103,8 +103,14 @@ final class _UniversalBlePeripheral implements BlePeripheral {
         .map(
           (BleService service) => BleGattService(
             uuid: service.uuid,
-            characteristicUuids: List<String>.unmodifiable(
-              service.characteristics.map((BleCharacteristic characteristic) => characteristic.uuid),
+            characteristics: List<BleGattCharacteristic>.unmodifiable(
+              service.characteristics.map(
+                (BleCharacteristic characteristic) => BleGattCharacteristic(
+                  uuid: characteristic.uuid,
+                  write: characteristic.properties.contains(CharacteristicProperty.write),
+                  writeWithoutResponse: characteristic.properties.contains(CharacteristicProperty.writeWithoutResponse),
+                ),
+              ),
             ),
           ),
         )

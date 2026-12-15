@@ -3,6 +3,20 @@ import 'dart:typed_data';
 
 import 'package:ax25_ble/ax25_ble.dart';
 
+// Test-side UUID literals, kept independent of the package constants so a
+// changed UUID in the code fails the tests.
+const String tdService = '0000ff00-0000-1000-8000-00805f9b34fb';
+const String tdRx = '0000ff01-0000-1000-8000-00805f9b34fb';
+const String tdTx = '0000ff02-0000-1000-8000-00805f9b34fb';
+const String tdAtReply = '0000ff21-0000-1000-8000-00805f9b34fb';
+const String tdAtCommand = '0000ff22-0000-1000-8000-00805f9b34fb';
+
+const String kissService = '00000001-ba2a-46c9-ae49-01b0961f68bb';
+const String kissTx = '00000002-ba2a-46c9-ae49-01b0961f68bb';
+const String kissRx = '00000003-ba2a-46c9-ae49-01b0961f68bb';
+
+const String tdAdvertisedName = 'TIDRADIO KIT';
+
 final class FakeWrite {
   FakeWrite({
     required this.serviceUuid,
@@ -28,6 +42,7 @@ class FakeBlePeripheral implements BlePeripheral {
     this.negotiatedMtu = 23,
     this.mtuError,
     this.discoverError,
+    this.discoverHook,
     this.writeHook,
   }) : services = services ?? const <BleGattService>[];
 
@@ -38,6 +53,7 @@ class FakeBlePeripheral implements BlePeripheral {
   int negotiatedMtu;
   Object? mtuError;
   Object? discoverError;
+  FutureOr<void> Function(FakeBlePeripheral peripheral)? discoverHook;
   FakeWriteHook? writeHook;
 
   final List<FakeWrite> writes = <FakeWrite>[];
@@ -53,6 +69,8 @@ class FakeBlePeripheral implements BlePeripheral {
 
   bool holdWrites = false;
   bool failNextWrite = false;
+  bool failHeldWritesOnDrop = true;
+  bool failHeldWritesOnDisconnect = true;
   final List<Completer<void>> _heldWrites = <Completer<void>>[];
 
   final Map<String, StreamController<Uint8List>> _notifications = <String, StreamController<Uint8List>>{};
@@ -73,7 +91,8 @@ class FakeBlePeripheral implements BlePeripheral {
 
   bool _hasCharacteristic(String serviceUuid, String characteristicUuid) {
     for (final service in services) {
-      if (service.uuid == serviceUuid && service.characteristicUuids.contains(characteristicUuid)) {
+      if (service.uuid == serviceUuid &&
+          service.characteristics.any((BleGattCharacteristic c) => c.uuid == characteristicUuid)) {
         return true;
       }
     }
@@ -86,6 +105,10 @@ class FakeBlePeripheral implements BlePeripheral {
   @override
   Future<List<BleGattService>> discoverServices() async {
     discoverCalls++;
+    final hook = discoverHook;
+    if (hook != null) {
+      await hook(this);
+    }
     final error = discoverError;
     if (error != null) {
       throw error;
@@ -167,18 +190,24 @@ class FakeBlePeripheral implements BlePeripheral {
     return negotiatedMtu;
   }
 
+  void _failHeldWrites(Object error) {
+    for (final held in List<Completer<void>>.of(_heldWrites)) {
+      if (!held.isCompleted) {
+        held.completeError(error);
+      }
+    }
+    _heldWrites.clear();
+  }
+
   @override
   Future<void> disconnect() async {
     disconnectCalls++;
     lifecycle.add('disconnect');
     final wasConnected = _connected;
     _connected = false;
-    for (final held in List<Completer<void>>.of(_heldWrites)) {
-      if (!held.isCompleted) {
-        held.completeError(StateError('The BLE link disconnected.'));
-      }
+    if (failHeldWritesOnDisconnect) {
+      _failHeldWrites(StateError('The BLE link disconnected.'));
     }
-    _heldWrites.clear();
     if (wasConnected && !_droppedReported && !_disconnects.isClosed) {
       _droppedReported = true;
       _disconnects.add(const BleDisconnectEvent());
@@ -214,12 +243,9 @@ class FakeBlePeripheral implements BlePeripheral {
     if (!_disconnects.isClosed) {
       _disconnects.add(BleDisconnectEvent(error: error));
     }
-    for (final held in List<Completer<void>>.of(_heldWrites)) {
-      if (!held.isCompleted) {
-        held.completeError(StateError('The BLE link was lost.'));
-      }
+    if (failHeldWritesOnDrop) {
+      _failHeldWrites(StateError('The BLE link was lost.'));
     }
-    _heldWrites.clear();
   }
 }
 
@@ -304,33 +330,41 @@ class FakeBleCentral implements BleBackend {
 }
 
 BleGattService tdBl1FakeService() => const BleGattService(
-      uuid: tdBl1ServiceUuid,
-      characteristicUuids: <String>[
-        tdBl1RxCharacteristicUuid,
-        tdBl1TxCharacteristicUuid,
-        tdBl1AtReplyCharacteristicUuid,
-        tdBl1AtCommandCharacteristicUuid,
+      uuid: tdService,
+      characteristics: <BleGattCharacteristic>[
+        BleGattCharacteristic(uuid: tdRx),
+        BleGattCharacteristic(uuid: tdTx, write: true, writeWithoutResponse: true),
+        BleGattCharacteristic(uuid: tdAtReply),
+        BleGattCharacteristic(uuid: tdAtCommand, write: true),
       ],
     );
 
-BleGattService kissBleFakeService() => const BleGattService(
-      uuid: kissBleServiceUuid,
-      characteristicUuids: <String>[
-        kissBleRxCharacteristicUuid,
-        kissBleTxCharacteristicUuid,
+BleGattService kissBleFakeService({
+  bool write = true,
+  bool writeWithoutResponse = true,
+}) =>
+    BleGattService(
+      uuid: kissService,
+      characteristics: <BleGattCharacteristic>[
+        BleGattCharacteristic(uuid: kissRx),
+        BleGattCharacteristic(
+          uuid: kissTx,
+          write: write,
+          writeWithoutResponse: writeWithoutResponse,
+        ),
       ],
     );
 
 const BleScannedDevice tdBl1Advert = BleScannedDevice(
   deviceId: 'td-bl1-mac',
-  name: tdBl1AdvertisedName,
-  serviceUuids: <String>[tdBl1ServiceUuid],
+  name: tdAdvertisedName,
+  serviceUuids: <String>[tdService],
 );
 
 const BleScannedDevice kissBleAdvert = BleScannedDevice(
   deviceId: 'kiss-ble-id',
   name: 'TNC4 Mobilinkd',
-  serviceUuids: <String>[kissBleServiceUuid],
+  serviceUuids: <String>[kissService],
 );
 
 typedef FakeReplyChunker = List<List<int>> Function(String reply);
@@ -343,6 +377,7 @@ final class FakeTdBl1Device {
     this.resetDropsLink = true,
     this.rstWriteFails = false,
     this.replyToBaudQuery = true,
+    this.dataOnBaudQuery = const <List<int>>[],
   });
 
   int baudRate;
@@ -353,6 +388,7 @@ final class FakeTdBl1Device {
   bool resetDropsLink;
   bool rstWriteFails;
   bool replyToBaudQuery;
+  List<List<int>> dataOnBaudQuery;
 
   static const Map<int, int> _rateForCode = <int, int>{
     2: 9600,
@@ -367,13 +403,16 @@ final class FakeTdBl1Device {
       deviceId: deviceId,
       services: <BleGattService>[tdBl1FakeService()],
       writeHook: (FakeBlePeripheral p, FakeWrite write) {
-        if (write.characteristicUuid != tdBl1AtCommandCharacteristicUuid) {
+        if (write.characteristicUuid != tdAtCommand) {
           return;
         }
         final raw = write.text;
         commands.add(raw);
         final command = raw.trim();
         if (command == 'AT+BAUD?') {
+          for (final chunk in dataOnBaudQuery) {
+            peripheral.notify(tdService, tdRx, chunk);
+          }
           if (!replyToBaudQuery) {
             return;
           }
@@ -407,13 +446,13 @@ final class FakeTdBl1Device {
   void _sendAtReply(FakeBlePeripheral peripheral, String reply) {
     final chunks = replyChunker?.call(reply) ?? <List<int>>[reply.codeUnits];
     for (final chunk in chunks) {
-      peripheral.notify(tdBl1ServiceUuid, tdBl1AtReplyCharacteristicUuid, chunk);
+      peripheral.notify(tdService, tdAtReply, chunk);
     }
   }
 }
 
 Future<void> settle() async {
-  for (var i = 0; i < 20; i++) {
+  for (var i = 0; i < 30; i++) {
     await Future<void>.delayed(Duration.zero);
   }
 }
