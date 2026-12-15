@@ -133,3 +133,7 @@ This check list has not been run here: there is no TD-BL-1 or radio on this mach
 7. Put PACKET/P's programming port in KISS mode (the KISS TNC serial mode rather than the Terminal console) at 115200 8N1. Wrap the same link in `KissModem(link: link, clock: clock)` and subscribe to `modem.events`. Call `setIdentity` with your callsign and `send` a small datagram. Expect `SendAccepted`, then one `TransmittedEvent` with the tag and the radio transmitting. Have a second station send a KISS frame, or feed one to the radio, and expect a `ReceivedEvent` carrying the datagram from `FF01`. This checks the KISS shim and ByteLink together on real hardware.
 8. Power off the dongle or move out of range. Expect `link.closed` to complete once, `link.input` to close, a later `link.write` to throw `StateError`, and the peripheral connection to be released once.
 9. Call `TdBl1ByteLink.connect(UniversalBleCentral())` again. Expect it to find the dongle and return a working link. Without the dongle, expect a scan timeout rather than a hang.
+
+## License
+
+[BSD-2-Clause](LICENSE).

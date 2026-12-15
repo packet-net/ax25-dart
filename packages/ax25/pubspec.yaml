@@ -1,18 +1,23 @@
 name: ax25
-description: AX.25 v2.2 codec and SDL-driven link layer in pure Dart.
+description: AX.25 v2.2 frame codec, link layer and sessions in pure Dart, driven by the AX.25 SDL state tables.
 version: 0.1.0
-publish_to: none
+repository: https://github.com/packet-net/ax25-dart
+homepage: https://github.com/packet-net/ax25-dart/tree/main/packages/ax25
+issue_tracker: https://github.com/packet-net/ax25-dart/issues
 resolution: workspace
 
 environment:
   sdk: ^3.6.0
 
+topics:
+  - ax25
+  - ham-radio
+  - packet-radio
+  - protocol
+  - state-machine
+
 dependencies:
-  ax25sdl:
-    git:
-      url: https://github.com/packet-net/ax25sdl.git
-      ref: 8453fcad5f174ea2e53b71e788c70b87a216181a
-      path: spec/dart
+  ax25sdl: ^0.1.0
   modem_host: ^0.1.0
 
 dev_dependencies:

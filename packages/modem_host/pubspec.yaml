@@ -1,11 +1,20 @@
 name: modem_host
-description: Host interface for packet modems, with a fake modem for host tests.
+description: Modem-neutral host interface for packet radios, a KISS shim, TCP byte links, and an in-memory fake modem.
 version: 0.1.0
-publish_to: none
+repository: https://github.com/packet-net/ax25-dart
+homepage: https://github.com/packet-net/ax25-dart/tree/main/packages/modem_host
+issue_tracker: https://github.com/packet-net/ax25-dart/issues
 resolution: workspace
 
 environment:
   sdk: ^3.6.0
+
+topics:
+  - ax25
+  - ham-radio
+  - kiss
+  - packet-radio
+  - modem
 
 dev_dependencies:
   lints: ^6.0.0
