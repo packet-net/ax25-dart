@@ -11,7 +11,7 @@ dependencies:
   ax25sdl:
     git:
       url: https://github.com/packet-net/ax25sdl.git
-      ref: dart-backend
+      ref: 8453fcad5f174ea2e53b71e788c70b87a216181a
       path: spec/dart
   modem_host: ^0.1.0
 
