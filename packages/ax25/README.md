@@ -1,10 +1,10 @@
 # ax25
 
-AX.25 version 2.2 codec and SDL-driven link layer in pure Dart.
+AX.25 version 2.2 codec and SDL-driven link layer in pure Dart, over the modem-neutral host interface in `modem_host`. The host interface replaces KISS; KISS is a backwards-compatibility shim behind it and the only backend for now.
 
 ## Layout
 
-`package:ax25/ax25.dart` exports everything.
+`package:ax25/ax25.dart` exports the codec, link layer, sessions and tuning policy interface. The opt-in OFDM-FM tuning policy is in `package:ax25/ofdm_fm_tuning.dart` and is not exported by `package:ax25/ax25.dart`.
 
 The codec covers callsigns and SSIDs, destination and source addresses,
 digipeater paths, every frame type in modulo 8 and modulo 128, PID values,
@@ -45,14 +45,15 @@ expedited-response predicate.
   `XidParameters.rawParameters`. Bytes after the Group Length parameter field
   are an error.
 
-Frames are KISS-form bytes: no opening or closing flags and no FCS.
+Frame encoding uses the KISS byte form: no opening or closing flags and no FCS.
 
 ## Link layer
 
-The link layer walks the generated `ax25sdl` Dart tables for the data link,
-management data link and link multiplexer machines. Actions, guards and events
-come from the tables' closed enums; the dispatcher and guard evaluator switch
-exhaustively over them.
+The link layer runs over the modem-neutral host interface. It walks the
+generated `ax25sdl` Dart tables for the data link, management data link and
+link multiplexer machines. Actions, guards and events come from the tables'
+closed enums; the dispatcher and guard evaluator switch exhaustively over
+them.
 
 - `Ax25Host` owns one `Modem`, calls `setIdentity(identity)` once at
   construction, subscribes to its single event stream and creates lower-level
@@ -67,14 +68,14 @@ exhaustively over them.
   frame), a unique tag and `SendPriority.expedited` when the frame type is
   RR, RNR, REJ, SREJ, UA or DM (`Ax25Frame.isExpedited`, regardless of the
   command bit), otherwise `SendPriority.ordinary`. Frames are handed to the
-  modem freely, with no per-link one-frame pacing. As pdn-soundmodem's
-  `OfdmFmFramePort` does, an expedited frame is sent as ordinary while any
-  ordinary frame to the same station is still outstanding, and an ordinary
-  count is released on `Transmitted`, `Dropped` or refusal. The outstanding
-  entry is registered before `modem.send`, so a synchronous `DroppedEvent` is
-  not lost. A second copy of a frame whose first copy is still outstanding is
-  not handed to the modem again; it shares the original completion, as
-  pdn-soundmodem's `OfdmFmAx25Transport.Submit` does.
+  modem freely, with no per-link one-frame pacing. These are host-interface
+  behaviours gated only by the modem's capability statement: an expedited
+  frame is downgraded to ordinary while any ordinary frame to the same
+  station is still outstanding, and an ordinary count is released on
+  `Transmitted`, `Dropped` or refusal. The outstanding entry is registered
+  before `modem.send`, so a synchronous `DroppedEvent` is not lost. A second
+  copy of a frame whose first copy is still outstanding is not handed to the
+  modem again; it shares the original completion.
 - `Ax25Link` is the per-link object for the session/listener layer to wrap.
   It exposes `connect({bool? extended, List<Callsign>? digipeaters})`,
   `disconnect`, `sendData`, `sendUnitData` (both with an optional per-call
@@ -108,9 +109,11 @@ exhaustively over them.
 ### Timers, window and host advice
 
 - Every timer runs on the injected `Clock`. T1 starts when `Transmitted`
-  arrives for the frame that should start it, not when the frame is queued.
-  A frame refused by `send` or ended in `Dropped` leaves the tables' retry
-  path to T1 (or TM201 for XID). While a frame is in flight (waiting for
+  arrives for the frame that should start it, not when the frame is queued;
+  the reported time is exact only when the modem's `exactTransmitted`
+  capability is true, and is the transport write time otherwise. A frame
+  refused by `send` or ended in `Dropped` leaves the tables' retry path to T1
+  (or TM201 for XID). While a frame is in flight (waiting for
   `Transmitted` or `Dropped`) T1 is held under the same `4 * T1V` hold
   ceiling as a busy channel; when the ceiling passes, T1 is armed, so a
   modem that never reports the frame cannot freeze the link's timers. Once a
@@ -118,7 +121,21 @@ exhaustively over them.
   unheld, so a busy level stuck forever still reaches N2. If the ceiling
   armed T1 for a frame still in flight, a later `Transmitted` re-arms T1 for
   a full T1V from TX-complete.
-- `LinkTuner` is a port of packet-net/pdn-soundmodem's
+- Link tuning is opt-in. With no tuning policy selected, every modem, adaptive
+  or not, behaves conventionally: the configured `t1` is the initial SRT/T1V
+  seed (`SRT = t1/2`, `T1V = 2*SRT`) and the tables' own SRT smoothing and
+  retry backoff run. `LinkTuningPolicy` (exported by `package:ax25/ax25.dart`)
+  receives the link-state facts the host interface gives (the `LinkStateEvent`
+  fields and, when `exactTransmitted` is true, the `TransmittedEvent` airtime
+  and reply waits) and returns a K and/or T1 update or nothing. Select a
+  policy through `Ax25LinkOptions.tuningPolicy` or the matching `Ax25Station`
+  options. A modem that reports the `adaptive` capability still gets the
+  conventional default unless the app selects a policy. A link-state report
+  with `LinkKnowledge.configured` restores the configured K and T1 and stops
+  policy tuning for that link.
+- The OFDM-FM arithmetic is one opt-in policy, `OfdmFmLinkTuning` in
+  `package:ax25/ofdm_fm_tuning.dart`, not exported by
+  `package:ax25/ax25.dart`. It is a port of packet-net/pdn-soundmodem's
   `OfdmFmStation/LinkTuner.cs` at commit
   `fa5e5ac748a0b25c5f32ff94960c2635472d5623`, with `ReplyWait.PeerDecodeFactor`
   from M0LTE/M0LTE.OfdmFm at commit
@@ -128,39 +145,30 @@ exhaustively over them.
   `modulus - 1`, and
   `T1 = replyWaitUpper + fullBurst + 1.5 * fullBurst`, where
   `fullBurst = max(2.5 s, ((256 + 17 + 2) * 8 / backRate) + 0.5 s)`.
-  An adaptive link starts with that first-contact tuning in its constructor,
-  before any `LinkStateEvent` and with an empty modem snapshot. On
-  `Transmitted` the timer is recomputed from that burst's own
-  `replyWaitUpper` and the back rate; a later link state cannot shorten a
-  per-burst timer. The link is retuned once the connect dispatch has finished
-  and the state is `Connected`, after the table's connect-time writes, from
-  the newest link state (first contact when none has arrived).
-- A plain modem (the KISS shim or any fixed configured link with no adaptive
-  capability) behaves like a conventional stack: the configured `t1` is the
-  initial SRT/T1V seed (`SRT = t1/2`, `T1V = 2*SRT`) and the tables' SRT
-  smoothing and retry backoff run normally. `LinkTuner` does not apply to it;
-  a later fixed `LinkStateEvent` does not reset the tuned values.
-- T1, T3 and TM201 are held while the channel is busy (`ChannelBusyEvent`,
-  when the `channelBusy` capability is true) or while any receive bracket is
-  open (`ReceivingEvent` to `BurstFinishedEvent`, when `receivingBracket` is
-  true), on every link and for brackets from any station, as packet.net's
-  `Ax25Listener.LinkHolds` does. A busy-or-in-flight hold episode is capped
-  at `4 * T1V` from its first hold; past that the timers run until nothing
-  wants holding, so a busy level that never clears still reaches N2. Each
-  bracket has a deadline of the burst's stated end plus 15 s (`DecodeLimit`
-  from pdn-soundmodem's `OfdmFmAx25Transport`); the latest deadline bounds all
-  open brackets, which are dropped with their holds when it passes. The close
-  contract is exactly one `BurstFinishedEvent` per `ReceivingEvent`, in order
-  per sender, so bound-dropped slots stay in the open list until their own
-  late close consumes the stale entry (ignored by sequence) rather than
-  closing a newer bracket early; the next close matches the newer bracket.
-  T2 is never held or paused by a busy hold, a bracket or `suspendAll`, and
-  still fires while the channel is busy. When a real bracket close arrives,
-  any running T2 is cancelled and `LM_SEIZE_confirm` is posted for every link
-  so the acknowledgement goes at once; this matches packet.net's
-  `OnAdvisorBurstFinished`. An unmatched or stale `BurstFinishedEvent` returns
-  without flushing T2, matching C# `OfdmFmAx25Transport.OnBurstFinished`'s
-  early returns.
+  It starts with first-contact tuning before any `LinkStateEvent` and with an
+  empty modem snapshot. On `Transmitted` the timer is recomputed from that
+  burst's own `replyWaitUpper` and the back rate; a later link state cannot
+  shorten a per-burst timer. The link is retuned once the connect dispatch
+  has finished and the state is `Connected`, after the table's connect-time
+  writes, from the newest link state (first contact when none has arrived).
+- Host-interface timer holds: T1, T3 and TM201 are held while the channel is
+  busy (`ChannelBusyEvent`, when the `channelBusy` capability is true) or
+  while any receive bracket is open (`ReceivingEvent` to `BurstFinishedEvent`,
+  when `receivingBracket` is true), on every link and for brackets from any
+  station. A busy-or-in-flight hold episode is capped at `4 * T1V` from its
+  first hold; past that the timers run until nothing wants holding, so a busy
+  level that never clears still reaches N2. Each bracket has a deadline of the
+  burst's stated end plus 15 s; the latest deadline bounds all open brackets,
+  which are dropped with their holds when it passes. The close contract is
+  exactly one `BurstFinishedEvent` per `ReceivingEvent`, in order per sender,
+  so bound-dropped slots stay in the open list until their own late close
+  consumes the stale entry (ignored by sequence) rather than closing a newer
+  bracket early; the next close matches the newer bracket. T2 is never held or
+  paused by a busy hold, a bracket or `suspendAll`, and still fires while the
+  channel is busy. When a real bracket close arrives, any running T2 is
+  cancelled and `LM_SEIZE_confirm` is posted for every link so the
+  acknowledgement goes at once. An unmatched or stale `BurstFinishedEvent`
+  returns without flushing T2.
 - The I-frame queue is a FIFO for new data. Old retransmissions re-enter at
   the head in their own order (after any old entries already queued and ahead
   of fresh data), and a fresh frame pushed back after popping (peer busy or

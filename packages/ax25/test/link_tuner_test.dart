@@ -1,6 +1,6 @@
 import 'dart:math' as math;
 
-import 'package:ax25/ax25.dart';
+import 'package:ax25/ofdm_fm_tuning.dart';
 import 'package:modem_host/modem_host.dart';
 import 'package:test/test.dart';
 
@@ -11,6 +11,33 @@ import 'package:test/test.dart';
 /// and its real-burst theory needs the C# StationRig; the former is covered
 /// here by the two format-room vectors from that table and the latter is not
 /// ported (no station simulator in this pure Dart package).
+LinkStateEvent linkState({
+  required bool located,
+  double? outRate,
+  double? backRate,
+  int burstRoomBytes = 4096,
+  double? replyUpperSeconds = 2.203,
+  LinkKnowledge knowledge = LinkKnowledge.ownEstimate,
+}) =>
+    LinkStateEvent(
+      address: LinkAddress.fromAscii('M0XYZ'),
+      located: located,
+      format: located ? 0 : null,
+      rateBitsPerSecond: outRate,
+      recommendedRateBitsPerSecond: backRate,
+      datagramRoom: 300,
+      knowledge: knowledge,
+      age: Duration.zero,
+      gone: false,
+      burstRoom: burstRoomBytes,
+      replyWaitUpper: replyUpperSeconds == null ? null : Duration(microseconds: (replyUpperSeconds * 1000000).round()),
+    );
+
+Tuning tune(LinkStateEvent state) {
+  final update = OfdmFmLinkTuning().onLinkState(state);
+  return Tuning(update!.k!, update.t1!);
+}
+
 Tuning at(
   double outKbit,
   double backKbit, {
@@ -18,7 +45,32 @@ Tuning at(
   double replyUpper = 2.203,
   bool located = true,
 }) =>
-    LinkTuner.compute(LinkView(located, outKbit * 1000, backKbit * 1000, burstRoomBytes, replyUpper));
+    tune(linkState(
+      located: located,
+      outRate: outKbit * 1000,
+      backRate: backKbit * 1000,
+      burstRoomBytes: burstRoomBytes,
+      replyUpperSeconds: replyUpper,
+    ));
+
+TransmittedEvent transmitted({Duration? replyWaitUpper, double rate = 70400}) => TransmittedEvent(
+      tag: 1,
+      to: LinkAddress.fromAscii('M0XYZ'),
+      burst: 1,
+      format: 0,
+      rateBitsPerSecond: rate,
+      airtime: const Duration(milliseconds: 100),
+      time: const Duration(milliseconds: 100),
+      replyWaitUpper: replyWaitUpper,
+    );
+
+Duration burstTimer(double replyWaitSeconds, double backBitsPerSecond) {
+  final state = linkState(located: true, outRate: backBitsPerSecond, backRate: backBitsPerSecond);
+  final replyWait = Duration(microseconds: (replyWaitSeconds * 1000000).round());
+  final update =
+      OfdmFmLinkTuning().onTransmitted(transmitted(replyWaitUpper: replyWait, rate: backBitsPerSecond), state);
+  return update!.t1!;
+}
 
 // Literal expected timers from pdn-soundmodem LinkTunerTests.cs at
 // fa5e5ac748a0b25c5f32ff94960c2635472d5623, evaluated with
@@ -33,27 +85,28 @@ const Duration burstTimerAtZeroWait70400 = Duration(milliseconds: 6250);
 
 void main() {
   test('Until_the_link_is_located_and_both_rates_are_known_it_is_one_frame_and_thirty_seconds', () {
-    expect(LinkTuner.compute(const LinkView(false, null, null, 0, null)), const Tuning(1, Duration(seconds: 30)));
+    expect(tune(linkState(located: false, outRate: null, backRate: null, burstRoomBytes: 0, replyUpperSeconds: null)),
+        const Tuning(1, Duration(seconds: 30)));
     expect(
-      LinkTuner.compute(const LinkView(false, 70400, 70400, 4096, 2.203)),
+      tune(linkState(located: false, outRate: 70400, backRate: 70400)),
       const Tuning(1, Duration(seconds: 30)),
       reason: 'not located: the rates are not about this peer yet',
     );
     expect(
-      LinkTuner.compute(const LinkView(true, 70400, null, 4096, 2.203)),
+      tune(linkState(located: true, outRate: 70400, backRate: null)),
       const Tuning(1, Duration(seconds: 30)),
       reason: 'the way back is not known',
     );
     expect(
-      LinkTuner.compute(const LinkView(true, null, 70400, 4096, 2.203)),
+      tune(linkState(located: true, outRate: null, backRate: 70400)),
       const Tuning(1, Duration(seconds: 30)),
     );
     expect(
-      LinkTuner.compute(const LinkView(true, 0, 70400, 4096, 2.203)),
+      tune(linkState(located: true, outRate: 0, backRate: 70400)),
       const Tuning(1, Duration(seconds: 30)),
     );
     expect(
-      LinkTuner.compute(const LinkView(true, 70400, 70400, 4096, null)),
+      tune(linkState(located: true, outRate: 70400, backRate: 70400, replyUpperSeconds: null)),
       const Tuning(1, Duration(seconds: 30)),
       reason: 'no reply wait: no path to time yet',
     );
@@ -83,7 +136,7 @@ void main() {
       (12500, 12500, 3574, 12),
       (26100, 26100, 7456, 27),
     ]) {
-      final computed = LinkTuner.compute(LinkView(true, outRate, backRate, room, 2.203));
+      final computed = tune(linkState(located: true, outRate: outRate, backRate: backRate, burstRoomBytes: room));
       expect(computed.k, math.min(LinkTuner.mostFrames, math.max(1, room ~/ (LinkTuner.frameBytes + 2))));
       expect(computed.k, expected, reason: 'room $room bytes a burst');
     }
@@ -115,9 +168,9 @@ void main() {
   });
 
   test('The_timer_for_the_burst_that_just_went_is_its_own_upper_wait_plus_a_full_reply_burst_and_our_decode', () {
-    expect(LinkTuner.timer(5.0, 70400), burstTimerAt70400);
-    expect(LinkTuner.timer(5.0, 250), burstTimerAt250);
-    expect(LinkTuner.timer(-1, 70400), burstTimerAtZeroWait70400, reason: 'a nonsensical figure is held at no wait');
+    expect(burstTimer(5.0, 70400), burstTimerAt70400);
+    expect(burstTimer(5.0, 250), burstTimerAt250);
+    expect(burstTimer(-1, 70400), burstTimerAtZeroWait70400, reason: 'a nonsensical figure is held at no wait');
     expect(() => LinkTuner.timer(5.0, 0), throwsArgumentError);
   });
 
@@ -130,21 +183,54 @@ void main() {
     expect(slow.t1v, greaterThan(fast.t1v));
   });
 
-  test('LinkView_from_LinkStateEvent_maps_fields', () {
-    final event = LinkStateEvent(
-      address: LinkAddress.fromAscii('M0XYZ'),
+  test('Policy_maps_LinkStateEvent_fields', () {
+    final event = linkState(
       located: true,
-      format: 0,
-      rateBitsPerSecond: 70400,
-      recommendedRateBitsPerSecond: 70400,
-      datagramRoom: 300,
+      outRate: 70400,
+      backRate: 70400,
+      burstRoomBytes: 4096,
+      replyUpperSeconds: 2.203,
       knowledge: LinkKnowledge.report,
-      age: Duration.zero,
-      gone: false,
-      burstRoom: 4096,
-      replyWaitUpper: const Duration(microseconds: 2203000),
     );
-    expect(LinkView.fromLinkState(event).burstRoomBytes, 4096);
-    expect(LinkTuner.computeLinkState(event).k, 14);
+    final update = OfdmFmLinkTuning().onLinkState(event)!;
+    expect(update.k, 14);
+    expect(update.t1, timerAt70400);
+  });
+
+  test('Policy_keeps_a_per_burst_timer_against_a_shorter_link_state', () {
+    final policy = OfdmFmLinkTuning();
+    final state = linkState(located: true, outRate: 70400, backRate: 70400);
+    final burst = policy.onTransmitted(transmitted(replyWaitUpper: const Duration(seconds: 5)), state)!;
+    expect(burst.k, isNull);
+    expect(burst.t1, burstTimerAt70400);
+    final later = policy.onLinkState(
+      linkState(
+        located: true,
+        outRate: 70400,
+        backRate: 70400,
+        burstRoomBytes: 4096,
+        replyUpperSeconds: 0.1,
+      ),
+    )!;
+    expect(later.t1, burstTimerAt70400, reason: 'a later link state cannot shorten a per-burst timer');
+    policy.onDisconnected();
+    final afterDisconnect = policy.onLinkState(
+      linkState(
+        located: true,
+        outRate: 70400,
+        backRate: 70400,
+        burstRoomBytes: 4096,
+        replyUpperSeconds: 0.1,
+      ),
+    )!;
+    expect(afterDisconnect.t1, lessThan(burstTimerAt70400));
+  });
+
+  test('Policy_ignores_a_configured_link_state', () {
+    expect(
+      OfdmFmLinkTuning()
+          .onLinkState(linkState(located: true, outRate: 70400, backRate: 70400, knowledge: LinkKnowledge.configured)),
+      isNull,
+    );
   });
 }

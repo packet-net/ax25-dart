@@ -1,4 +1,5 @@
-/// Dart port of packet.net/pdn-soundmodem's AX.25 host-interface link tuner.
+/// Dart port of packet.net/pdn-soundmodem's AX.25 host-interface link tuner,
+/// as an opt-in OFDM-FM link tuning policy.
 ///
 /// Source: packet-net/pdn-soundmodem
 /// `src/Packet.SoundModem/Modems/OfdmFmStation/LinkTuner.cs` at commit
@@ -11,6 +12,8 @@ library;
 import 'dart:math' as math;
 
 import 'package:modem_host/modem_host.dart';
+
+import 'link/link_tuning.dart';
 
 /// What the modem says about the link to a peer, in the terms the tuner needs.
 final class LinkView {
@@ -117,5 +120,64 @@ final class LinkTuner {
     final ourDecode = peerDecodeFactor * fullBurst;
     final total = math.max(0.0, replyWaitUpperSeconds) + fullBurst + ourDecode;
     return Duration(microseconds: (total * 1000000.0).round());
+  }
+}
+
+/// OFDM-FM link tuning: first-contact K=1 and T1=30 s until the link is
+/// located with both rates and a reply wait, then K from the burst room and
+/// T1 from the reply wait plus a full reply burst and our decode of it.
+///
+/// Per-burst timers come from [TransmittedEvent] and are not shortened by a
+/// later link state until the connection ends.
+final class OfdmFmLinkTuning implements LinkTuningPolicy {
+  OfdmFmLinkTuning();
+
+  Duration? _perBurstT1;
+
+  @override
+  LinkTuning? initial() => _fromTuning(LinkTuner.compute(LinkView.firstContact));
+
+  @override
+  LinkTuning? onLinkState(LinkStateEvent event) {
+    if (event.knowledge == LinkKnowledge.configured) return null;
+    return _fromTuning(LinkTuner.computeLinkState(event));
+  }
+
+  @override
+  LinkTuning? onTransmitted(TransmittedEvent event, LinkStateEvent? linkState) {
+    final latest = linkState;
+    if (latest == null ||
+        latest.knowledge == LinkKnowledge.configured ||
+        !latest.located ||
+        latest.rateBitsPerSecond == null ||
+        latest.rateBitsPerSecond! <= 0 ||
+        latest.recommendedRateBitsPerSecond == null ||
+        latest.recommendedRateBitsPerSecond! <= 0 ||
+        latest.replyWaitUpper == null ||
+        latest.replyWaitUpper! <= Duration.zero) {
+      return null;
+    }
+    final replyWait = event.replyWaitUpper ?? latest.replyWaitUpper!;
+    final t1 = LinkTuner.timer(
+      replyWait.inMicroseconds / 1000000.0,
+      latest.recommendedRateBitsPerSecond!,
+    );
+    _perBurstT1 = t1;
+    return LinkTuning(t1: t1);
+  }
+
+  @override
+  void onDisconnected() {
+    _perBurstT1 = null;
+  }
+
+  @override
+  LinkTuningPolicy newLink() => OfdmFmLinkTuning();
+
+  LinkTuning _fromTuning(Tuning tuning) {
+    var timer = tuning.t1v;
+    final perBurst = _perBurstT1;
+    if (perBurst != null && perBurst > timer) timer = perBurst;
+    return LinkTuning(k: tuning.k, t1: timer);
   }
 }

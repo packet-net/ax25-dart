@@ -847,4 +847,28 @@ void main() {
     expect(copy.segmenterReassembler, base.segmenterReassembler);
     expect(identical(copy.quirks, base.quirks), isTrue);
   });
+
+  test('Ax25LinkOptions.copyWith carries the tuning policy', () {
+    final policy = LinkTuningPolicyStub();
+    final configured = Ax25LinkOptions(tuningPolicy: policy);
+    expect(identical(configured.copyWith(acceptIncoming: true, k: 6).tuningPolicy, policy), isTrue);
+    expect(configured.copyWith(tuningPolicy: null).tuningPolicy, isNull);
+  });
+}
+
+final class LinkTuningPolicyStub implements LinkTuningPolicy {
+  @override
+  LinkTuning? initial() => null;
+
+  @override
+  LinkTuning? onLinkState(LinkStateEvent event) => null;
+
+  @override
+  LinkTuning? onTransmitted(TransmittedEvent event, LinkStateEvent? linkState) => null;
+
+  @override
+  void onDisconnected() {}
+
+  @override
+  LinkTuningPolicy newLink() => LinkTuningPolicyStub();
 }

@@ -138,7 +138,7 @@ sealed class Ax25Frame {
       (!destination.commandResponseBit && !source.commandResponseBit) ||
       (destination.commandResponseBit && source.commandResponseBit);
 
-  /// True if this frame type is expedited on the adaptive modem link:
+  /// True if this frame type is expedited on the modem host interface:
   /// RR, RNR, REJ, SREJ, UA or DM regardless of the command/response bit.
   /// Matches pdn-soundmodem `Kiss/Ax25Header.cs` `IsExpedited`.
   bool get isExpedited => _expeditedResponseTypes.contains(type);

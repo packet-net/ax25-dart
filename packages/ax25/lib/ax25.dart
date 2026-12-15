@@ -21,7 +21,7 @@ export 'src/link/context.dart'
         modulusOf;
 export 'src/link/event.dart';
 export 'src/link/link_multiplexer.dart';
-export 'src/link/link_tuner.dart';
+export 'src/link/link_tuning.dart';
 export 'src/link/management_data_link.dart';
 export 'src/link/quirks.dart';
 export 'src/link/signals.dart';

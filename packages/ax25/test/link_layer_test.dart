@@ -1,4 +1,5 @@
 import 'package:ax25/ax25.dart';
+import 'package:ax25/ofdm_fm_tuning.dart';
 import 'package:modem_host/modem_host.dart';
 import 'package:test/test.dart';
 
@@ -222,7 +223,11 @@ void main() {
     });
 
     test('holds T1 through the Receiving/BurstFinished bracket', () async {
-      final rig = await Rig.connected(extended: false);
+      final rig = await Rig.connected(
+        extended: false,
+        aOptions: Ax25LinkOptions(tuningPolicy: OfdmFmLinkTuning()),
+        bOptions: Ax25LinkOptions(tuningPolicy: OfdmFmLinkTuning()),
+      );
       addTearDown(rig.close);
       rig.aModem.configureLink(
         LinkAddress.fromAscii(bob.toString()),
@@ -288,8 +293,46 @@ void main() {
       expect(rig.b.context.k, 6);
     });
 
+    test('an adaptive FakeModem with no tuning policy keeps configured K and T1 and adapts SRT', () async {
+      final rig = await Rig.connected(
+        capabilities: const ModemCapabilities(adaptive: true, exactTransmitted: true),
+        aOptions: const Ax25LinkOptions(
+          t1: Duration(seconds: 10),
+          t2: Duration(seconds: 3),
+          k: 6,
+        ),
+        bOptions: const Ax25LinkOptions(
+          t1: Duration(seconds: 10),
+          t2: Duration(seconds: 3),
+          k: 6,
+        ),
+      );
+      addTearDown(rig.close);
+      expect(rig.b.context.k, 6, reason: 'the configured K applies with no policy');
+      expect(rig.b.context.srtMs, 5000);
+      expect(rig.b.context.t1vMs, 10000);
+      expect(rig.b.context.rc, 0);
+
+      rig.b.sendData('b'.codeUnits);
+      await settle();
+      await pumpFor(rig.clock, const Duration(milliseconds: 20));
+      expect(rig.b.context.va, 0);
+      expect(rig.b.isRunning('T1'), isTrue);
+      await pumpFor(rig.clock, const Duration(seconds: 3), step: const Duration(milliseconds: 10));
+      await pumpFor(rig.clock, const Duration(milliseconds: 20));
+      expect(rig.b.context.va, 1);
+      // 3.020 s elapsed of 10 s: SRT = 7/8*5000 + 1/8*3020 = 4752.5 ms.
+      expect(rig.b.context.srtMs, 4752.5);
+      expect(rig.b.context.t1vMs, 9505);
+      expect(rig.b.context.k, 6);
+    });
+
     test('bounds the window from LinkState burst room', () async {
-      final rig = await Rig.connected(extended: false);
+      final rig = await Rig.connected(
+        extended: false,
+        aOptions: Ax25LinkOptions(tuningPolicy: OfdmFmLinkTuning()),
+        bOptions: Ax25LinkOptions(tuningPolicy: OfdmFmLinkTuning()),
+      );
       addTearDown(rig.close);
       rig.aModem.configureLink(
         LinkAddress.fromAscii(bob.toString()),
@@ -306,7 +349,11 @@ void main() {
   });
 
   test('T1 starts at Transmitted, not when the frame is queued', () async {
-    final rig = await Rig.connected(extended: false);
+    final rig = await Rig.connected(
+      extended: false,
+      aOptions: Ax25LinkOptions(tuningPolicy: OfdmFmLinkTuning()),
+      bOptions: Ax25LinkOptions(tuningPolicy: OfdmFmLinkTuning()),
+    );
     addTearDown(rig.close);
     rig.aModem.unpair();
     rig.aModem.configureLink(
