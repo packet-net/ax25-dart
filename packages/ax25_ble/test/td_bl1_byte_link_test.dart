@@ -271,6 +271,37 @@ void main() {
       expect(peripheral.disconnectCalls, 1);
     });
 
+    test('a drop while the AT channel stops before the link is built is reported as a drop', () async {
+      final device = FakeTdBl1Device(baudRate: 115200);
+      final peripheral = device.newPeripheral();
+      peripheral.notificationCancelHook = (FakeBlePeripheral p, String characteristicUuid) async {
+        if (characteristicUuid == tdAtReply) {
+          p.dropLink();
+          await Future<void>.delayed(Duration.zero);
+        }
+      };
+      final central = FakeBleCentral(
+        scanDevices: <BleScannedDevice>[tdBl1Advert],
+        connections: <FakeBlePeripheral>[peripheral],
+      );
+      final clock = FakeClock();
+      final future = TdBl1ByteLink.connect(central, clock: clock);
+      await expectLater(
+        future,
+        throwsA(
+          isA<BleLinkException>().having(
+            (BleLinkException error) => error.message,
+            'message',
+            'TD-BL-1 disconnected during setup.',
+          ),
+        ),
+      );
+      await settle();
+      expect(clock.activeTimers, 0);
+      expect(peripheral.unsubscribed, <String>[tdRx, tdAtReply]);
+      expect(peripheral.disconnectCalls, 1);
+    });
+
     test('a drop during discovery is reported as a drop and cleans up', () async {
       final peripheral = FakeBlePeripheral(
         deviceId: tdBl1Advert.deviceId,

@@ -62,11 +62,14 @@ jobs:
           if [ "$ok" -ne 1 ]; then
             rm -rf "$d"
             tmp="$(mktemp -d)"
+            trap 'rm -rf "$tmp"' EXIT
             curl -sSfL -o "$tmp/flutter.tar.xz" "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_$FLUTTER_VERSION-stable.tar.xz"
             echo "$FLUTTER_SHA256  $tmp/flutter.tar.xz" | sha256sum -c -
             tar -xJf "$tmp/flutter.tar.xz" -C "$tmp"
             chmod -R u+x "$tmp/flutter/bin"
-            mkdir -p "$(dirname "$d")" && mv "$tmp/flutter" "$d" && rm -rf "$tmp"
+            mkdir -p "$(dirname "$d")" && mv "$tmp/flutter" "$d"
+            rm -rf "$tmp"
+            trap - EXIT
             "$d/bin/flutter" --version
           fi
           echo "$d/bin" >> "$GITHUB_PATH"

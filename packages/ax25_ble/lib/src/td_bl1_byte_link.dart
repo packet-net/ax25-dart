@@ -35,8 +35,10 @@ const Map<int, int> tdBl1BaudCodes = <int, int>{
 /// Radio data goes out on FF02 with write without response in 20-byte chunks
 /// regardless of the negotiated MTU (the dongle has no flow control and its
 /// maximum MTU is unknown). Radio data arrives as FF01 notifications. Data
-/// arriving during the AT exchange is buffered and delivered on `input` once
-/// the link is returned.
+/// arriving during the initial AT exchange is buffered and delivered on
+/// `input` once the link is returned only when no baud change happens. When
+/// the baud rate changes, that data is discarded with the old connection
+/// before `AT+RST`.
 ///
 /// AT commands go out on FF22 with write with response and replies arrive as
 /// FF21 notifications; NUL bytes are stripped and a reply ends with `OK`.
@@ -227,6 +229,7 @@ Future<TdBl1ByteLink> _connectTd(
     }
     await channel.stop();
     channel = null;
+    current.watch.check();
     final ready = current;
     current = null;
     final link = TdBl1ByteLink._(
