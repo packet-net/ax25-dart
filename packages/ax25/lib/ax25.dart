@@ -28,4 +28,5 @@ export 'src/link/signals.dart';
 export 'src/link/timer_scheduler.dart';
 export 'src/link/transition_context.dart' show PendingFrame, SdlHooks, TransitionContext;
 export 'src/pid.dart';
+export 'src/session.dart';
 export 'src/xid.dart';

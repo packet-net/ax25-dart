@@ -48,6 +48,34 @@ final class Ax25LinkOptions {
   final bool acceptIncoming;
   final bool segmenterReassembler;
   final Ax25SessionQuirks quirks;
+
+  /// Returns a copy with the named fields replaced.
+  Ax25LinkOptions copyWith({
+    Duration? t1,
+    Duration? t2,
+    Duration? t3,
+    Duration? tm201,
+    int? n1,
+    int? n2,
+    int? k,
+    bool? halfDuplex,
+    bool? acceptIncoming,
+    bool? segmenterReassembler,
+    Ax25SessionQuirks? quirks,
+  }) =>
+      Ax25LinkOptions(
+        t1: t1 ?? this.t1,
+        t2: t2 ?? this.t2,
+        t3: t3 ?? this.t3,
+        tm201: tm201 ?? this.tm201,
+        n1: n1 ?? this.n1,
+        n2: n2 ?? this.n2,
+        k: k ?? this.k,
+        halfDuplex: halfDuplex ?? this.halfDuplex,
+        acceptIncoming: acceptIncoming ?? this.acceptIncoming,
+        segmenterReassembler: segmenterReassembler ?? this.segmenterReassembler,
+        quirks: quirks ?? this.quirks,
+      );
 }
 
 /// A modem host plus its per-peer links.
@@ -60,6 +88,10 @@ final class Ax25Host {
     this.modem, {
     required Callsign identity,
     required this.clock,
+    Iterable<Callsign> localCallsigns = const <Callsign>[],
+    this.onInboundFrame,
+    this.onModemError,
+    this.onModemClosed,
   }) : identity = identity {
     final result = modem.setIdentity(identity.toString());
     if (result == IdentityResult.invalid) {
@@ -68,7 +100,13 @@ final class Ax25Host {
     if (result == IdentityResult.different) {
       throw StateError('The modem already has a different identity callsign');
     }
-    _subscription = modem.events.listen(_onModemEvent);
+    _localCallsigns.add(identity);
+    _localCallsigns.addAll(localCallsigns);
+    _subscription = modem.events.listen(
+      _onModemEvent,
+      onError: (Object error, StackTrace stackTrace) => onModemError?.call(error, stackTrace),
+      onDone: () => onModemClosed?.call(),
+    );
   }
 
   /// OfdmFmAx25Transport.DecodeLimit: how long after a burst's stated end the
@@ -80,6 +118,22 @@ final class Ax25Host {
   final Clock clock;
   final Callsign identity;
 
+  /// Called for every decoded inbound frame before it is routed to a link.
+  ///
+  /// [local] is the frame's destination callsign and [remote] its source.
+  /// A frame that arrives before the link it needs exists may use this hook
+  /// to add the link synchronously with [addLink], in which case routing finds
+  /// it afterwards.
+  void Function(Callsign local, Callsign remote, Ax25Frame frame)? onInboundFrame;
+
+  /// Called when the modem's event stream raises an error. The stream stays
+  /// open; only its end closes the host.
+  final void Function(Object error, StackTrace stackTrace)? onModemError;
+
+  /// Called when the modem's event stream ends.
+  final void Function()? onModemClosed;
+
+  final Set<Callsign> _localCallsigns = <Callsign>{};
   late final StreamSubscription<ModemEvent> _subscription;
   final Map<String, Ax25Link> _links = <String, Ax25Link>{};
   final List<Ax25Link> _activeLinks = <Ax25Link>[];
@@ -346,9 +400,10 @@ final class Ax25Host {
     final routing = normal ?? extended!;
     final local = routing.destination.callsign;
     final remote = routing.source.callsign;
+    onInboundFrame?.call(local, remote, routing);
     var link = _links[_linkKey(local, remote)];
     if (link == null) {
-      if (local != identity) return;
+      if (!_localCallsigns.contains(local)) return;
       // No link has been added for this peer. Answer from Disconnected with
       // acceptIncoming false (a non-listening station).
       final transient = Ax25Link._(

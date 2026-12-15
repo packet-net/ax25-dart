@@ -1,0 +1,3 @@
+tags:
+  interop:
+    skip: "Requires a real AX.25 stack over KISS TCP. Run with: dart test --run-skipped -t interop"
