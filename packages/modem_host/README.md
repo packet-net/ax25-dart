@@ -160,3 +160,7 @@ Then in `packages/modem_host`:
 ```
 dart test
 ```
+
+## License
+
+[BSD-2-Clause](LICENSE).

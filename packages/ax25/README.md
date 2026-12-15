@@ -363,7 +363,10 @@ stack acknowledges DISC.
 
 The link tests run on `FakeClock` with paired `FakeModem`s and replay the
 `ax25sdl` golden traces copied from the `dart-backend` branch under
-`test/traces`. The package pins `ax25sdl` to main commit
-`8453fcad5f174ea2e53b71e788c70b87a216181a`. Golden-trace steps must provide
-`pf` and the applicable `nr`/`ns` fields; omitting one is an error, not a
-default. The trace runtime seeds `modulo` and `version_2_2` independently.
+`test/traces`. Golden-trace steps must provide `pf` and the applicable
+`nr`/`ns` fields; omitting one is an error, not a default. The trace runtime
+seeds `modulo` and `version_2_2` independently.
+
+## License
+
+[BSD-2-Clause](LICENSE).

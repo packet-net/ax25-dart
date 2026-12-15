@@ -1,0 +1,312 @@
+name: publish-pub
+
+# Publishes the ax25-dart packages to pub.dev on tags:
+#   modem_host-v* -> packages/modem_host
+#   ax25-v*       -> packages/ax25
+#   ax25_ble-v*   -> packages/ax25_ble
+# Version is taken from the tag (strip the `<package>-v` prefix), so e.g.
+# tagging `ax25-v0.2.0` publishes ax25 0.2.0. The version in that package's
+# pubspec.yaml must match the tag or the job fails.
+#
+# Publishing uses pub.dev automated publishing over GitHub OIDC
+# (id-token: write), with no stored pub.dev token. pub.dev only accepts an
+# OIDC token from a workflow triggered by a tag push, so publishing runs
+# only on tag pushes. workflow_dispatch runs validation and the dry runs
+# only and uploads nothing.
+#
+# First versions (0.1.0) are published by hand; see docs/publishing.md.
+# After each package exists, enable automated publishing on its pub.dev
+# Admin page with repository packet-net/ax25-dart and the tag pattern for
+# that package.
+
+on:
+  push:
+    tags:
+      - 'modem_host-v*'
+      - 'ax25-v*'
+      - 'ax25_ble-v*'
+  workflow_dispatch:
+
+concurrency:
+  group: publish-pub-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish-modem-host:
+    name: publish modem_host to pub.dev
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/modem_host-v')
+    runs-on: [self-hosted, Linux, X64]
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      DART_VERSION: 3.13.7
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check the tools this job needs
+        run: |
+          set -euo pipefail
+          for tool in curl python3; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "::error::this runner has no '$tool': install the package that provides it"
+              exit 1
+            fi
+          done
+      # Only GitHub-owned actions may run here, so the Dart SDK is fetched by hand into the
+      # runner account's home, pinned, and reused across runs.
+      - name: Ensure Dart
+        run: |
+          d="$HOME/.cache/dart-sdk-$DART_VERSION"
+          if [ ! -x "$d/bin/dart" ]; then
+            tmp="$(mktemp -d)"
+            curl -sSfL -o "$tmp/sdk.zip" "https://storage.googleapis.com/dart-archive/channels/stable/release/$DART_VERSION/sdk/dartsdk-linux-x64-release.zip"
+            python3 -c "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$tmp/sdk.zip" "$tmp"
+            chmod -R u+x "$tmp/dart-sdk/bin"
+            mkdir -p "$(dirname "$d")" && mv "$tmp/dart-sdk" "$d" && rm -rf "$tmp"
+          fi
+          echo "$d/bin" >> "$GITHUB_PATH"
+      - run: dart --version
+      - name: resolve version from tag
+        if: github.event_name == 'push'
+        id: parse
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF#refs/tags/}"
+          version="${tag#modem_host-v}"
+          if [ -z "$version" ] || [ "$version" = "$tag" ]; then
+            echo "::error::Unexpected tag '${tag}'; expected modem_host-v<version>."
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Publishing modem_host version: ${version}"
+      - name: assert packages/modem_host/pubspec.yaml version matches the tag
+        if: github.event_name == 'push'
+        working-directory: packages/modem_host
+        env:
+          VERSION: ${{ steps.parse.outputs.version }}
+        run: |
+          set -euo pipefail
+          manifest_version="$(awk '/^version:/ {print $2; exit}' pubspec.yaml)"
+          echo "pubspec.yaml version: ${manifest_version}; tag version: ${VERSION}"
+          if [ "${manifest_version}" != "${VERSION}" ]; then
+            echo "::error::packages/modem_host/pubspec.yaml version (${manifest_version}) != tag version (${VERSION}). Bump pubspec.yaml and re-tag."
+            exit 1
+          fi
+      - name: pub get
+        run: dart pub get
+      - name: publish dry run
+        working-directory: packages/modem_host
+        run: dart pub publish --dry-run
+      # pub.dev automated publishing: mint a GitHub OIDC token with audience
+      # https://pub.dev, register it as the pub.dev token from PUB_TOKEN (the
+      # token value is never written to the token file), then publish.
+      - name: publish modem_host to pub.dev
+        if: github.event_name == 'push'
+        working-directory: packages/modem_host
+        env:
+          XDG_CONFIG_HOME: ${{ runner.temp }}/dart-config
+        run: |
+          set -euo pipefail
+          response="$(curl -sSf -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https%3A%2F%2Fpub.dev")"
+          token="$(printf '%s' "$response" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')"
+          if [ -z "$token" ]; then
+            echo "::error::No OIDC token returned by GitHub."
+            exit 1
+          fi
+          export PUB_TOKEN="$token"
+          trap 'dart pub token remove https://pub.dev || true' EXIT
+          dart pub token add https://pub.dev --env-var PUB_TOKEN
+          dart pub publish --force
+
+  publish-ax25:
+    name: publish ax25 to pub.dev
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/ax25-v')
+    runs-on: [self-hosted, Linux, X64]
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      DART_VERSION: 3.13.7
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check the tools this job needs
+        run: |
+          set -euo pipefail
+          for tool in curl python3; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "::error::this runner has no '$tool': install the package that provides it"
+              exit 1
+            fi
+          done
+      # Only GitHub-owned actions may run here, so the Dart SDK is fetched by hand into the
+      # runner account's home, pinned, and reused across runs.
+      - name: Ensure Dart
+        run: |
+          d="$HOME/.cache/dart-sdk-$DART_VERSION"
+          if [ ! -x "$d/bin/dart" ]; then
+            tmp="$(mktemp -d)"
+            curl -sSfL -o "$tmp/sdk.zip" "https://storage.googleapis.com/dart-archive/channels/stable/release/$DART_VERSION/sdk/dartsdk-linux-x64-release.zip"
+            python3 -c "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$tmp/sdk.zip" "$tmp"
+            chmod -R u+x "$tmp/dart-sdk/bin"
+            mkdir -p "$(dirname "$d")" && mv "$tmp/dart-sdk" "$d" && rm -rf "$tmp"
+          fi
+          echo "$d/bin" >> "$GITHUB_PATH"
+      - run: dart --version
+      - name: resolve version from tag
+        if: github.event_name == 'push'
+        id: parse
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF#refs/tags/}"
+          version="${tag#ax25-v}"
+          if [ -z "$version" ] || [ "$version" = "$tag" ]; then
+            echo "::error::Unexpected tag '${tag}'; expected ax25-v<version>."
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Publishing ax25 version: ${version}"
+      - name: assert packages/ax25/pubspec.yaml version matches the tag
+        if: github.event_name == 'push'
+        working-directory: packages/ax25
+        env:
+          VERSION: ${{ steps.parse.outputs.version }}
+        run: |
+          set -euo pipefail
+          manifest_version="$(awk '/^version:/ {print $2; exit}' pubspec.yaml)"
+          echo "pubspec.yaml version: ${manifest_version}; tag version: ${VERSION}"
+          if [ "${manifest_version}" != "${VERSION}" ]; then
+            echo "::error::packages/ax25/pubspec.yaml version (${manifest_version}) != tag version (${VERSION}). Bump pubspec.yaml and re-tag."
+            exit 1
+          fi
+      - name: pub get
+        run: dart pub get
+      - name: publish dry run
+        working-directory: packages/ax25
+        run: dart pub publish --dry-run
+      # pub.dev automated publishing: mint a GitHub OIDC token with audience
+      # https://pub.dev, register it as the pub.dev token from PUB_TOKEN (the
+      # token value is never written to the token file), then publish.
+      - name: publish ax25 to pub.dev
+        if: github.event_name == 'push'
+        working-directory: packages/ax25
+        env:
+          XDG_CONFIG_HOME: ${{ runner.temp }}/dart-config
+        run: |
+          set -euo pipefail
+          response="$(curl -sSf -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https%3A%2F%2Fpub.dev")"
+          token="$(printf '%s' "$response" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')"
+          if [ -z "$token" ]; then
+            echo "::error::No OIDC token returned by GitHub."
+            exit 1
+          fi
+          export PUB_TOKEN="$token"
+          trap 'dart pub token remove https://pub.dev || true' EXIT
+          dart pub token add https://pub.dev --env-var PUB_TOKEN
+          dart pub publish --force
+
+  publish-ax25-ble:
+    name: publish ax25_ble to pub.dev
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/ax25_ble-v')
+    runs-on: [self-hosted, Linux, X64]
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      FLUTTER_VERSION: 3.47.8
+      FLUTTER_SHA256: baf7dcc5a3dbba60fe863bf493a6cf203195621f7786eaa5a1bba02cd0d87dd2
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check the tools this job needs
+        run: |
+          set -euo pipefail
+          for tool in curl sha256sum tar xz; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "::error::this runner has no '$tool': install the package that provides it"
+              exit 1
+            fi
+          done
+      # Only GitHub-owned actions may run here, so the Flutter SDK is fetched by hand into the
+      # runner account's home, pinned, and reused across runs.
+      - name: Ensure Flutter
+        run: |
+          d="$HOME/.cache/flutter-sdk-$FLUTTER_VERSION"
+          ok=0
+          if [ -x "$d/bin/flutter" ]; then
+            version="$("$d/bin/flutter" --version 2>/dev/null || true)"
+            case "$version" in
+              *"Flutter $FLUTTER_VERSION "*) ok=1 ;;
+            esac
+          fi
+          if [ "$ok" -ne 1 ]; then
+            rm -rf "$d"
+            tmp="$(mktemp -d)"
+            trap 'rm -rf "$tmp"' EXIT
+            curl -sSfL -o "$tmp/flutter.tar.xz" "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_$FLUTTER_VERSION-stable.tar.xz"
+            echo "$FLUTTER_SHA256  $tmp/flutter.tar.xz" | sha256sum -c -
+            tar -xJf "$tmp/flutter.tar.xz" -C "$tmp"
+            chmod -R u+x "$tmp/flutter/bin"
+            mkdir -p "$(dirname "$d")" && mv "$tmp/flutter" "$d"
+            rm -rf "$tmp"
+            trap - EXIT
+            "$d/bin/flutter" --version
+          fi
+          echo "$d/bin" >> "$GITHUB_PATH"
+      - run: flutter --version
+      - name: resolve version from tag
+        if: github.event_name == 'push'
+        id: parse
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF#refs/tags/}"
+          version="${tag#ax25_ble-v}"
+          if [ -z "$version" ] || [ "$version" = "$tag" ]; then
+            echo "::error::Unexpected tag '${tag}'; expected ax25_ble-v<version>."
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Publishing ax25_ble version: ${version}"
+      - name: assert packages/ax25_ble/pubspec.yaml version matches the tag
+        if: github.event_name == 'push'
+        working-directory: packages/ax25_ble
+        env:
+          VERSION: ${{ steps.parse.outputs.version }}
+        run: |
+          set -euo pipefail
+          manifest_version="$(awk '/^version:/ {print $2; exit}' pubspec.yaml)"
+          echo "pubspec.yaml version: ${manifest_version}; tag version: ${VERSION}"
+          if [ "${manifest_version}" != "${VERSION}" ]; then
+            echo "::error::packages/ax25_ble/pubspec.yaml version (${manifest_version}) != tag version (${VERSION}). Bump pubspec.yaml and re-tag."
+            exit 1
+          fi
+      - name: pub get
+        working-directory: packages/ax25_ble
+        run: flutter pub get
+      - name: publish dry run
+        working-directory: packages/ax25_ble
+        run: flutter pub publish --dry-run
+      # pub.dev automated publishing: mint a GitHub OIDC token with audience
+      # https://pub.dev, register it as the pub.dev token from PUB_TOKEN (the
+      # token value is never written to the token file), then publish.
+      - name: publish ax25_ble to pub.dev
+        if: github.event_name == 'push'
+        working-directory: packages/ax25_ble
+        env:
+          XDG_CONFIG_HOME: ${{ runner.temp }}/dart-config
+        run: |
+          set -euo pipefail
+          response="$(curl -sSf -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https%3A%2F%2Fpub.dev")"
+          token="$(printf '%s' "$response" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')"
+          if [ -z "$token" ]; then
+            echo "::error::No OIDC token returned by GitHub."
+            exit 1
+          fi
+          export PUB_TOKEN="$token"
+          trap 'dart pub token remove https://pub.dev || true' EXIT
+          dart pub token add https://pub.dev --env-var PUB_TOKEN
+          flutter pub publish --force

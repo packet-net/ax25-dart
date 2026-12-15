@@ -21,7 +21,7 @@ final modem = KissModem(link: link);
 
 Checked from the downloaded pub.dev archives and pub.dev API on 2026-12-15:
 
-- **Chosen: `universal_ble` 3.5.0.** Its `LICENSE` in `https://pub.dev/api/archives/universal_ble-3.5.0.tar.gz` is the BSD 3-Clause License, "Copyright (c) 2024, Navideck Labs", with no commercial-use restriction. The pubspec lists Android and iOS (plus Linux, macOS, web and Windows), and 3.5.0 was published 2026-12-15. Its README states it is free for commercial or personal use under BSD 3-Clause.
+- **Chosen: `universal_ble` 3.5.0.** Its `LICENSE` in `https://pub.dev/api/archives/universal_ble-3.5.0.tar.gz` is the BSD 3-Clause License, "Copyright (c) 2024, Navideck Labs", with no commercial-use restriction. The pubspec lists Android and iOS (plus Linux, macOS, web and Windows). Its README states it is free for commercial or personal use under BSD 3-Clause.
 - **Rejected: `flutter_blue_plus` 2.3.17.** Its `LICENSE` in `https://pub.dev/api/archives/flutter_blue_plus-2.3.17.tar.gz` is the "FlutterBluePlus License Version 1.6", which says "For for-profit use and by for-profit organizations, a commercial license is required." That is not a permissive licence. Releases up to 1.36.8 were BSD-3; releases from 2.0.0 onward use this licence (the archive also carries `LICENSE.md` explaining the split).
 - **Alternative: `flutter_reactive_ble` 5.6.0.** Its `LICENSE` in `https://pub.dev/api/archives/flutter_reactive_ble-5.6.0.tar.gz` is a BSD licence, "Copyright Signify Holding", with no commercial restriction. It supports Android and iOS and was published 2026-09-23. It passes the licence and maintenance checks; `universal_ble` was chosen because its latest release is more recent and it exposes MTU negotiation and connection-change streams directly.
 
@@ -133,3 +133,7 @@ This check list has not been run here: there is no TD-BL-1 or radio on this mach
 7. Put PACKET/P's programming port in KISS mode (the KISS TNC serial mode rather than the Terminal console) at 115200 8N1. Wrap the same link in `KissModem(link: link, clock: clock)` and subscribe to `modem.events`. Call `setIdentity` with your callsign and `send` a small datagram. Expect `SendAccepted`, then one `TransmittedEvent` with the tag and the radio transmitting. Have a second station send a KISS frame, or feed one to the radio, and expect a `ReceivedEvent` carrying the datagram from `FF01`. This checks the KISS shim and ByteLink together on real hardware.
 8. Power off the dongle or move out of range. Expect `link.closed` to complete once, `link.input` to close, a later `link.write` to throw `StateError`, and the peripheral connection to be released once.
 9. Call `TdBl1ByteLink.connect(UniversalBleCentral())` again. Expect it to find the dongle and return a working link. Without the dongle, expect a scan timeout rather than a hang.
+
+## License
+
+[BSD-2-Clause](LICENSE).

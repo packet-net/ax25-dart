@@ -7,3 +7,12 @@ workspace:
   - packages/ax25
 dev_dependencies:
   lints: ^6.0.0
+dependency_overrides:
+  # Temporary: ax25sdl 0.1.0 is not on pub.dev yet. Once it is published,
+  # delete this override so ax25 resolves the hosted package. See
+  # docs/publishing.md and README.md (Releasing).
+  ax25sdl:
+    git:
+      url: https://github.com/packet-net/ax25sdl.git
+      ref: 8453fcad5f174ea2e53b71e788c70b87a216181a
+      path: spec/dart
