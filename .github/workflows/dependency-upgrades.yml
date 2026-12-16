@@ -139,6 +139,59 @@ jobs:
           cp packages/ax25_ble/pubspec.yaml "$out/attempt1_ble_pubspec.yaml"
           printf '%s\n' "$failed" > "$out/attempt1_failed"
 
+          blocked_file="$out/blocked_packages"
+          : > "$blocked_file"
+          if [ "$attempt1_ok" -ne 1 ]; then
+            candidates=()
+            if ! cmp -s "$out/old_ax25_pubspec.yaml" "$out/attempt1_ax25_pubspec.yaml"; then
+              candidates+=("ax25sdl")
+            fi
+            if ! cmp -s "$out/old_ble_pubspec.yaml" "$out/attempt1_ble_pubspec.yaml"; then
+              candidates+=("modem_host")
+            fi
+            if [ "${#candidates[@]}" -gt 1 ]; then
+              printf '%s\n' "${candidates[@]}" > "$out/candidates"
+              : > "$out/isolation_results"
+              for candidate in "${candidates[@]}"; do
+                git reset --hard HEAD
+                git clean -fd
+                attempt_log="$out/isolate_${candidate}.log"
+                : > "$attempt_log"
+                failed=""
+                if [ "$candidate" = "ax25sdl" ]; then
+                  candidate_latest="$(cat "$out/latest_ax25sdl")"
+                  sed -i -E "s|^(  ax25sdl:) .*|\1 ^${candidate_latest}|" packages/ax25/pubspec.yaml
+                else
+                  candidate_latest="$(cat "$out/latest_modem_host")"
+                  sed -i -E "s|^(  modem_host:) .*|\1 ^${candidate_latest}|" packages/ax25_ble/pubspec.yaml
+                fi
+                isolate_ok=0
+                if run_step "dart pub upgrade" dart pub upgrade \
+                  && run_step "flutter pub upgrade (ax25_ble)" in_dir packages/ax25_ble flutter pub upgrade \
+                  && run_step "sync traces" tool/sync_traces.sh \
+                  && run_checks
+                then
+                  isolate_ok=1
+                fi
+                printf '%s\n' "$failed" > "$out/isolate_${candidate}_failed"
+                printf '%s %s %s\n' "$candidate" "$candidate_latest" "$isolate_ok" >> "$out/isolation_results"
+                if [ "$isolate_ok" -ne 1 ]; then
+                  printf '%s %s\n' "$candidate" "$candidate_latest" >> "$blocked_file"
+                fi
+              done
+              if [ ! -s "$blocked_file" ]; then
+                for candidate in "${candidates[@]}"; do
+                  candidate_latest="$(cat "$out/latest_${candidate}")"
+                  printf '%s %s\n' "$candidate" "$candidate_latest" >> "$blocked_file"
+                done
+              fi
+            elif [ "${#candidates[@]}" -eq 1 ]; then
+              candidate="${candidates[0]}"
+              candidate_latest="$(cat "$out/latest_${candidate}")"
+              printf '%s %s\n' "$candidate" "$candidate_latest" >> "$blocked_file"
+            fi
+          fi
+
           if [ "$attempt1_ok" -eq 1 ]; then
             outcome="green"
             attempt="1"
@@ -176,19 +229,6 @@ jobs:
           else
             echo "Dependency checks failed"
           fi
-
-      - name: Raise or update blocked version issues
-        if: steps.bump.outputs.outcome == 'green' && steps.bump.outputs.attempt == '2'
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          python3 tool/upgrade_issues.py \
-            --state "$RUNNER_TEMP/upgrade" \
-            --repo "$GITHUB_REPOSITORY" \
-            --run-url "$RUN_URL" \
-            blocked
 
       - name: Raise or update failure issue
         if: steps.bump.outputs.outcome == 'red'
@@ -306,6 +346,20 @@ jobs:
             git commit -F "$out/commit_message.txt"
             git push origin HEAD:main
           } 2>&1 | tee "$out/commit.log"
+
+      - name: Raise or update blocked version issues
+        if: steps.commit.outcome == 'success' && steps.bump.outputs.outcome == 'green' && steps.bump.outputs.attempt == '2'
+        continue-on-error: true
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 tool/upgrade_issues.py \
+            --state "$RUNNER_TEMP/upgrade" \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-url "$RUN_URL" \
+            blocked
 
       - name: Close fixed issues
         if: steps.bump.outputs.outcome == 'green'

@@ -1,0 +1,6 @@
+Analyzing ax25-dart-cascade...
+
+  error - packages/ax25/lib/src/link/guard_evaluator.dart:308:28 - Undefined name '_doesNotExist'. Try correcting the name to one that is defined, or defining the name. - undefined_identifier
+warning - packages/ax25/lib/src/link/guard_evaluator.dart:308:11 - The declaration '_brokenFixture' isn't referenced. Try removing the declaration of '_brokenFixture'. - unused_element
+
+2 issues found.

@@ -11,7 +11,7 @@ from pathlib import Path
 
 COMPILE_ERROR_PATTERNS = (
     re.compile(r"(?m)^.*?:\d+:\d+: Error: "),
-    re.compile(r"(?m)^error - "),
+    re.compile(r"(?m)^\s*error - "),
     re.compile(r"Compilation failed"),
     re.compile(r"Failed to load .*test"),
     re.compile(r"(?m)^Error: "),
@@ -167,7 +167,14 @@ def api_request(method, path, payload=None):
 
 
 def list_open_issues(repo):
-    return api_request("GET", f"/repos/{repo}/issues?state=open&per_page=100")
+    issues = []
+    page = 1
+    while True:
+        batch = api_request("GET", f"/repos/{repo}/issues?state=open&per_page=100&page={page}")
+        issues.extend(batch)
+        if len(batch) < 100:
+            return issues
+        page += 1
 
 
 def upsert_issue(repo, title, body):
@@ -192,22 +199,34 @@ def close_issue(repo, issue, comment):
 
 
 def blocked_packages(state):
+    blocked_file = state / "blocked_packages"
+    if blocked_file.exists():
+        blocked = []
+        for line in blocked_file.read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                blocked.append((parts[0], parts[1]))
+        return blocked
     old_ax25 = state / "old_ax25_pubspec.yaml"
     old_ble = state / "old_ble_pubspec.yaml"
     attempt1_ax25 = state / "attempt1_ax25_pubspec.yaml"
     attempt1_ble = state / "attempt1_ble_pubspec.yaml"
-    blocked = []
+    moved = []
     if constraint(attempt1_ax25, "ax25sdl") != constraint(old_ax25, "ax25sdl"):
         version = read_optional(state / "latest_ax25sdl") or str(
             constraint(attempt1_ax25, "ax25sdl") or ""
         ).lstrip("^")
-        blocked.append(("ax25sdl", version))
+        moved.append(("ax25sdl", version))
     if constraint(attempt1_ble, "modem_host") != constraint(old_ble, "modem_host"):
         version = read_optional(state / "latest_modem_host") or str(
             constraint(attempt1_ble, "modem_host") or ""
         ).lstrip("^")
-        blocked.append(("modem_host", version))
-    return blocked
+        moved.append(("modem_host", version))
+    return moved if len(moved) == 1 else []
+
+
+def version_key(version):
+    return tuple(int(part) for part in re.findall(r"\d+", version))
 
 
 def make_blocked_body(state, package, version, run_url):
@@ -216,7 +235,7 @@ def make_blocked_body(state, package, version, run_url):
     log_lines = tail_lines(state / "attempt1.log")
     lines = [
         f"Automated dependency upgrade could not move {package} to {version}.",
-        "The within-constraint upgrade passed and was committed.",
+        "The within-constraint upgrade passed and its changes, if any, were committed to main.",
         "",
         f"Run: {run_url}",
         "",
@@ -292,6 +311,17 @@ def command_blocked(args):
         title = f"{package} {version} needs work"
         body = make_blocked_body(state, package, version, args.run_url)
         print(upsert_issue(args.repo, title, body))
+        pattern = re.compile(r"^" + re.escape(package) + r" (.+) needs work$")
+        for issue in list_open_issues(args.repo):
+            if "pull_request" in issue:
+                continue
+            match = pattern.match(issue.get("title", ""))
+            if not match:
+                continue
+            older_version = match.group(1)
+            if older_version != version and version_key(older_version) < version_key(version):
+                comment = f"Superseded by {package} {version} needs work: {args.run_url}"
+                print(close_issue(args.repo, issue, comment))
 
 
 def command_failed(args):
