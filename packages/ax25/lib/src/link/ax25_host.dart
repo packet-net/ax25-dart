@@ -92,8 +92,8 @@ final class Ax25LinkOptions {
 
 /// A modem host plus its per-peer links.
 ///
-/// The host calls [Modem.setIdentity] once at construction and owns the single
-/// [Modem.events] subscription. It maps an AX.25 frame's next hop and source to
+/// The host calls [PacketModem.setIdentity] once at construction and owns the single
+/// [PacketModem.events] subscription. It maps an AX.25 frame's next hop and source to
 /// the modem's link addresses and gives each frame a unique tag.
 final class Ax25Host {
   Ax25Host(
@@ -127,7 +127,7 @@ final class Ax25Host {
   /// OfdmFmAx25Transport.DecodeLimit.
   static const Duration decodeLimit = Duration(seconds: 15);
 
-  final Modem modem;
+  final PacketModem modem;
   final Clock clock;
   final Callsign identity;
 
@@ -264,7 +264,7 @@ final class Ax25Host {
         bytes,
         to: to,
         from: from,
-        protocol: 0,
+        protocol: LinkProtocol.ax25Frame,
         tag: tag,
         priority: priority,
       );
@@ -320,13 +320,10 @@ final class Ax25Host {
           _channelBusy = event.busy;
           _applyBusyToLinks();
         }
-      case OverheardEvent():
       case PathReportEvent():
       case BurstNotDecodedEvent():
-      case OccupancyEvent():
+      case ChannelOccupancyEvent():
       case CongestionEvent():
-      case ModemSentEvent():
-      case IdentifiedEvent():
         return;
     }
   }

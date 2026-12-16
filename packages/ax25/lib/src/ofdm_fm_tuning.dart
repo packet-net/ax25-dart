@@ -36,7 +36,7 @@ final class LinkView {
         link.located,
         link.rateBitsPerSecond,
         link.recommendedRateBitsPerSecond,
-        link.burstRoom ?? 0,
+        link.burstRoom,
         link.replyWaitUpper?.inMicroseconds == null ? null : link.replyWaitUpper!.inMicroseconds / 1000000.0,
       );
 
@@ -157,7 +157,7 @@ final class OfdmFmLinkTuning implements LinkTuningPolicy {
         latest.replyWaitUpper! <= Duration.zero) {
       return null;
     }
-    final replyWait = event.replyWaitUpper ?? latest.replyWaitUpper!;
+    final replyWait = event.replyWaitUpper;
     if (replyWait <= Duration.zero) return null;
     final t1 = LinkTuner.timer(
       replyWait.inMicroseconds / 1000000.0,

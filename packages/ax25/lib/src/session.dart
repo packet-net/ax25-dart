@@ -123,7 +123,7 @@ final class Ax25Station {
   }
 
   /// The modem this station owns and closes.
-  final Modem modem;
+  final PacketModem modem;
   late final Ax25LinkOptions _sessionOptions;
 
   late final List<Callsign> _callsigns;

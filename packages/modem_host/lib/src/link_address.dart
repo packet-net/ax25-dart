@@ -12,10 +12,13 @@ library;
 ///
 /// On the air an address travels as its [key], a CRC-32 over the bytes. A
 /// host that learned an address only from a received burst has the key alone;
-/// [LinkAddress.fromKey] makes a key-only address that [Modem.send] and
-/// [Modem.cancelAddress] accept in place of the full address. A key-only
-/// address is equal only to another key-only address with the same key, not
-/// to the byte address with bytes hashing to that key.
+/// [LinkAddress.fromKey] makes a key-only address that [PacketModem.send] and
+/// [PacketModem.cancelAddress] accept in place of the full address. Addresses
+/// with the same key are one station to every modem: a key-only address
+/// reaches the station first sent to by its full address, and events carry
+/// the first address the host gave. A key-only address is equal only to
+/// another key-only address with the same key, not to the byte address with
+/// bytes hashing to that key.
 final class LinkAddress {
   /// The most bytes an address has.
   static const int maxBytes = 32;
@@ -174,6 +177,6 @@ final class LinkAddress {
     if (_keyOnly) {
       return 'key ${_key.toRadixString(16).padLeft(8, '0').toUpperCase()}';
     }
-    return _bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    return _bytes.map((b) => b.toRadixString(16).padLeft(2, '0').toUpperCase()).join();
   }
 }
