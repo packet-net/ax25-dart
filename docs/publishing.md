@@ -24,7 +24,7 @@ Both repositories use `.github/workflows/publish-pub.yml`. It authenticates with
 ## Later releases
 
 1. Bump `version` in the package's `pubspec.yaml` and add the matching entry at the top of its `CHANGELOG.md`.
-2. Commit and push to `main` through a PR. Publish dependencies first when a bump needs a new version of one: `ax25sdl` before `ax25`; `modem_host` before `ax25` and `ax25_ble`.
+2. Commit and push to `main` through a PR. Publish dependencies first when a bump needs a new version of one: `ax25sdl` before `ax25`; `modem_host` before `ax25` and `ax25_ble`. When a new `ax25sdl` version arrives, the daily dependency-upgrade workflow commits the dependency and trace bump on green; a human then bumps and publishes `ax25` first, then `ax25_ble` if needed.
 3. Tag that commit and push the tag, for example:
 
 ```sh

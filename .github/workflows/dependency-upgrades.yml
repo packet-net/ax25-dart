@@ -1,0 +1,424 @@
+name: dependency-upgrades
+
+on:
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: dependency-upgrades
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  upgrade:
+    runs-on: [self-hosted, Linux, X64]
+    env:
+      DART_VERSION: 3.13.7
+      FLUTTER_VERSION: 3.47.8
+      FLUTTER_SHA256: baf7dcc5a3dbba60fe863bf493a6cf203195621f7786eaa5a1bba02cd0d87dd2
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+      # Only GitHub-owned actions may run here, so the Dart SDK is fetched by hand into the
+      # runner account's home, pinned, and reused across runs.
+      - name: Ensure Dart
+        run: |
+          d="$HOME/.cache/dart-sdk-$DART_VERSION"
+          if [ ! -x "$d/bin/dart" ]; then
+            tmp="$(mktemp -d)"
+            curl -sSfL -o "$tmp/sdk.zip" "https://storage.googleapis.com/dart-archive/channels/stable/release/$DART_VERSION/sdk/dartsdk-linux-x64-release.zip"
+            python3 -c "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$tmp/sdk.zip" "$tmp"
+            chmod -R u+x "$tmp/dart-sdk/bin"
+            mkdir -p "$(dirname "$d")" && mv "$tmp/dart-sdk" "$d" && rm -rf "$tmp"
+          fi
+          echo "$d/bin" >> "$GITHUB_PATH"
+      # Only GitHub-owned actions may run here, so the Flutter SDK is fetched by hand into the
+      # runner account's home, pinned, and reused across runs.
+      - name: Ensure Flutter
+        run: |
+          d="$HOME/.cache/flutter-sdk-$FLUTTER_VERSION"
+          ok=0
+          if [ -x "$d/bin/flutter" ]; then
+            version="$("$d/bin/flutter" --version 2>/dev/null || true)"
+            case "$version" in
+              *"Flutter $FLUTTER_VERSION "*) ok=1 ;;
+            esac
+          fi
+          if [ "$ok" -ne 1 ]; then
+            rm -rf "$d"
+            tmp="$(mktemp -d)"
+            trap 'rm -rf "$tmp"' EXIT
+            curl -sSfL -o "$tmp/flutter.tar.xz" "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_$FLUTTER_VERSION-stable.tar.xz"
+            echo "$FLUTTER_SHA256  $tmp/flutter.tar.xz" | sha256sum -c -
+            tar -xJf "$tmp/flutter.tar.xz" -C "$tmp"
+            chmod -R u+x "$tmp/flutter/bin"
+            mkdir -p "$(dirname "$d")" && mv "$tmp/flutter" "$d"
+            rm -rf "$tmp"
+            trap - EXIT
+            "$d/bin/flutter" --version
+          fi
+          echo "$d/bin" >> "$GITHUB_PATH"
+      - run: dart --version
+      - run: flutter --version
+      - name: Upgrade dependencies and verify
+        id: bump
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/upgrade"
+          rm -rf "$out"
+          mkdir -p "$out"
+          cp pubspec.lock "$out/old_root.lock"
+          cp packages/ax25_ble/pubspec.lock "$out/old_ble.lock"
+          cp packages/ax25/pubspec.yaml "$out/old_ax25_pubspec.yaml"
+          cp packages/ax25_ble/pubspec.yaml "$out/old_ble_pubspec.yaml"
+
+          fetch_latest() {
+            local name="$1" dest="$2"
+            curl -sSf "https://pub.dev/api/packages/$name" |
+              python3 -c 'import json,sys; print(json.load(sys.stdin)["latest"]["version"])' > "$dest"
+          }
+
+          in_dir() {
+            local dir="$1"
+            shift
+            (cd "$dir" && "$@")
+          }
+
+          failed=""
+          run_step() {
+            local name="$1"
+            shift
+            if "$@" >"$out/step.log" 2>&1; then
+              printf '\n=== %s ===\n' "$name" >> "$attempt_log"
+              cat "$out/step.log" >> "$attempt_log"
+              return 0
+            fi
+            printf '\n=== %s (failed) ===\n' "$name" >> "$attempt_log"
+            cat "$out/step.log" >> "$attempt_log"
+            failed="$name"
+            return 1
+          }
+
+          run_checks() {
+            run_step "dart pub get" dart pub get &&
+            run_step "dart format" dart format --output=none --set-exit-if-changed . &&
+            run_step "dart analyze" dart analyze --fatal-infos &&
+            run_step "dart test (modem_host)" in_dir packages/modem_host dart test &&
+            run_step "dart test (ax25)" in_dir packages/ax25 dart test &&
+            run_step "flutter pub get (ax25_ble)" in_dir packages/ax25_ble flutter pub get &&
+            run_step "flutter analyze (ax25_ble)" in_dir packages/ax25_ble flutter analyze &&
+            run_step "flutter test (ax25_ble)" in_dir packages/ax25_ble flutter test
+          }
+
+          attempt_log="$out/attempt1.log"
+          : > "$attempt_log"
+          failed=""
+          attempt1_ok=0
+          if run_step "fetch ax25sdl latest version" fetch_latest ax25sdl "$out/latest_ax25sdl" \
+            && run_step "fetch modem_host latest version" fetch_latest modem_host "$out/latest_modem_host" \
+            && latest_ax25sdl="$(cat "$out/latest_ax25sdl")" \
+            && latest_modem_host="$(cat "$out/latest_modem_host")" \
+            && run_step "update ax25sdl constraint" sed -i -E "s|^(  ax25sdl:) .*|\1 ^${latest_ax25sdl}|" packages/ax25/pubspec.yaml \
+            && run_step "update modem_host constraint (ax25)" sed -i -E "s|^(  modem_host:) .*|\1 ^${latest_modem_host}|" packages/ax25/pubspec.yaml \
+            && run_step "update modem_host constraint (ax25_ble)" sed -i -E "s|^(  modem_host:) .*|\1 ^${latest_modem_host}|" packages/ax25_ble/pubspec.yaml \
+            && run_step "dart pub upgrade" dart pub upgrade \
+            && run_step "flutter pub upgrade (ax25_ble)" in_dir packages/ax25_ble flutter pub upgrade \
+            && run_step "sync traces" tool/sync_traces.sh \
+            && run_checks
+          then
+            attempt1_ok=1
+          fi
+          cp pubspec.lock "$out/attempt1_root.lock"
+          cp packages/ax25_ble/pubspec.lock "$out/attempt1_ble.lock"
+          cp packages/ax25/pubspec.yaml "$out/attempt1_ax25_pubspec.yaml"
+          cp packages/ax25_ble/pubspec.yaml "$out/attempt1_ble_pubspec.yaml"
+          printf '%s\n' "$failed" > "$out/attempt1_failed"
+
+          if [ "$attempt1_ok" -eq 1 ]; then
+            outcome="green"
+          else
+            git reset --hard HEAD
+            git clean -fd
+            attempt_log="$out/attempt2.log"
+            : > "$attempt_log"
+            failed=""
+            if run_step "dart pub upgrade" dart pub upgrade \
+              && run_step "flutter pub upgrade (ax25_ble)" in_dir packages/ax25_ble flutter pub upgrade \
+              && run_step "sync traces" tool/sync_traces.sh \
+              && run_checks
+            then
+              outcome="green"
+            else
+              outcome="red"
+              cp pubspec.lock "$out/attempt2_root.lock"
+              cp packages/ax25_ble/pubspec.lock "$out/attempt2_ble.lock"
+              printf '%s\n' "$failed" > "$out/attempt2_failed"
+            fi
+          fi
+
+          echo "outcome=$outcome" >> "$GITHUB_OUTPUT"
+          if [ "$outcome" = "green" ]; then
+            echo "Dependency checks passed"
+          else
+            echo "Dependency checks failed"
+          fi
+
+      - name: Commit green upgrades to main
+        if: steps.bump.outputs.outcome == 'green'
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/upgrade"
+          paths=(
+            pubspec.lock
+            packages/ax25/pubspec.yaml
+            packages/ax25_ble/pubspec.yaml
+            packages/ax25_ble/pubspec.lock
+            packages/ax25/test/traces
+          )
+          if [ -z "$(git status --porcelain -- "${paths[@]}")" ]; then
+            echo "No dependency changes to commit"
+            exit 0
+          fi
+          python3 - "$out" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          out = Path(sys.argv[1])
+
+          def lock_versions(path):
+              versions = {}
+              in_packages = False
+              current = None
+              for line in path.read_text().splitlines():
+                  if line.startswith("packages:"):
+                      in_packages = True
+                      continue
+                  if in_packages and line.startswith("sdks:"):
+                      break
+                  if not in_packages:
+                      continue
+                  match = re.match(r"^  ([^ :]+):$", line)
+                  if match:
+                      current = match.group(1)
+                      continue
+                  if current:
+                      match = re.match(r"^    version: (.+)$", line)
+                      if match:
+                          versions[current] = match.group(1).strip().strip('"')
+              return versions
+
+          def constraint(path, name):
+              for line in path.read_text().splitlines():
+                  match = re.match(r"^\s*" + re.escape(name) + r":\s*(.+?)\s*$", line)
+                  if match:
+                      return match.group(1)
+              return None
+
+          old_root = lock_versions(out / "old_root.lock")
+          new_root = lock_versions(Path("pubspec.lock"))
+          old_ble = lock_versions(out / "old_ble.lock")
+          new_ble = lock_versions(Path("packages/ax25_ble/pubspec.lock"))
+          changed = {}
+          for old, new in ((old_root, new_root), (old_ble, new_ble)):
+              for name in sorted(set(old) | set(new)):
+                  if old.get(name) != new.get(name):
+                      changed[name] = (old.get(name), new.get(name))
+          constraint_changes = []
+          for label, old_path, new_path, names in (
+              (
+                  "packages/ax25/pubspec.yaml",
+                  out / "old_ax25_pubspec.yaml",
+                  Path("packages/ax25/pubspec.yaml"),
+                  ("ax25sdl", "modem_host"),
+              ),
+              (
+                  "packages/ax25_ble/pubspec.yaml",
+                  out / "old_ble_pubspec.yaml",
+                  Path("packages/ax25_ble/pubspec.yaml"),
+                  ("modem_host",),
+              ),
+          ):
+              for name in names:
+                  before = constraint(old_path, name)
+                  after = constraint(new_path, name)
+                  if before != after:
+                      constraint_changes.append((label, name, before, after))
+          lines = ["Automated dependency upgrade.", "", "Versions:"]
+          if changed:
+              for name in sorted(changed):
+                  before, after = changed[name]
+                  lines.append(f"- {name}: {before or 'none'} -> {after or 'none'}")
+          else:
+              lines.append("- none")
+          if constraint_changes:
+              lines.extend(["", "Constraints:"])
+              for label, name, before, after in constraint_changes:
+                  lines.append(f"- {label}: {name} {before} -> {after}")
+          (out / "commit_message.txt").write_text("\n".join(lines) + "\n")
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A -- "${paths[@]}"
+          git commit -F "$out/commit_message.txt"
+          git push origin HEAD:main
+
+      - name: Raise or update failure issue
+        if: steps.bump.outputs.outcome == 'red'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/run/${{ github.run_id }}
+        run: |
+          python3 - "$RUNNER_TEMP/upgrade" <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.request
+          from pathlib import Path
+
+          out = Path(sys.argv[1])
+
+          def lock_versions(path):
+              versions = {}
+              in_packages = False
+              current = None
+              for line in path.read_text().splitlines():
+                  if line.startswith("packages:"):
+                      in_packages = True
+                      continue
+                  if in_packages and line.startswith("sdks:"):
+                      break
+                  if not in_packages:
+                      continue
+                  match = re.match(r"^  ([^ :]+):$", line)
+                  if match:
+                      current = match.group(1)
+                      continue
+                  if current:
+                      match = re.match(r"^    version: (.+)$", line)
+                      if match:
+                          versions[current] = match.group(1).strip().strip('"')
+              return versions
+
+          def constraint(path, name):
+              for line in path.read_text().splitlines():
+                  match = re.match(r"^\s*" + re.escape(name) + r":\s*(.+?)\s*$", line)
+                  if match:
+                      return match.group(1)
+              return None
+
+          def read_optional(path):
+              text = path.read_text().strip() if path.exists() else ""
+              return text or "unknown"
+
+          old_root = lock_versions(out / "old_root.lock")
+          old_ble = lock_versions(out / "old_ble.lock")
+          latest_ax25sdl = read_optional(out / "latest_ax25sdl")
+          latest_modem_host = read_optional(out / "latest_modem_host")
+          old_ax25sdl = old_root.get("ax25sdl") or old_ble.get("ax25sdl")
+
+          def attempt_lines(number):
+              if number == 1:
+                  root = lock_versions(out / "attempt1_root.lock")
+                  ble = lock_versions(out / "attempt1_ble.lock")
+                  ax25_pubspec = out / "attempt1_ax25_pubspec.yaml"
+                  ble_pubspec = out / "attempt1_ble_pubspec.yaml"
+              else:
+                  root = lock_versions(out / "attempt2_root.lock")
+                  ble = lock_versions(out / "attempt2_ble.lock")
+                  ax25_pubspec = Path("packages/ax25/pubspec.yaml")
+                  ble_pubspec = Path("packages/ax25_ble/pubspec.yaml")
+              changed = {}
+              for old, new in ((old_root, root), (old_ble, ble)):
+                  for name in sorted(set(old) | set(new)):
+                      if old.get(name) != new.get(name):
+                          changed[name] = (old.get(name), new.get(name))
+              lines = [
+                  f"- failed step: {read_optional(out / f'attempt{number}_failed') or 'unknown'}",
+                  f"- newest published: ax25sdl {latest_ax25sdl}, modem_host {latest_modem_host}",
+                  f"- constraints in packages/ax25: ax25sdl {constraint(ax25_pubspec, 'ax25sdl')}, "
+                  f"modem_host {constraint(ax25_pubspec, 'modem_host')}",
+                  f"- constraints in packages/ax25_ble: modem_host {constraint(ble_pubspec, 'modem_host')}",
+              ]
+              if changed:
+                  lines.append(
+                      "- resolved versions: "
+                      + ", ".join(
+                          f"{name} {before or 'none'} -> {after or 'none'}"
+                          for name, (before, after) in sorted(changed.items())
+                      )
+                  )
+              else:
+                  lines.append("- resolved versions: unchanged")
+              return lines
+
+          lines = [
+              "Automated dependency upgrade failed.",
+              "",
+              f"Run: {os.environ['RUN_URL']}",
+              "",
+              "Attempt 1 (move ax25sdl and modem_host constraints to newest published versions):",
+              *attempt_lines(1),
+              "",
+              "Attempt 2 (within existing constraints):",
+              *attempt_lines(2),
+              "",
+              "Last 50 log lines (attempt 2):",
+              "```",
+          ]
+          log_lines = (out / "attempt2.log").read_text().splitlines()[-50:]
+          lines.extend(line.replace("```", "~~~") for line in log_lines)
+          lines.append("```")
+
+          moved_ax25sdl = latest_ax25sdl not in ("unknown", old_ax25sdl)
+          resolved_ax25sdl = lock_versions(out / "attempt2_root.lock").get("ax25sdl")
+          if moved_ax25sdl or resolved_ax25sdl != old_ax25sdl:
+              lines.extend([
+                  "",
+                  "A compile error in the link layer after an ax25sdl bump usually means new spec "
+                  "vocabulary: update the Dart link layer for the new SDL vocabulary.",
+              ])
+          body = "\n".join(lines) + "\n"
+
+          token = os.environ["GITHUB_TOKEN"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          def api(method, path, payload=None):
+              headers = {
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "Content-Type": "application/json",
+              }
+              data = None if payload is None else json.dumps(payload).encode()
+              request = urllib.request.Request(
+                  f"https://api.github.com{path}", data=data, headers=headers, method=method
+              )
+              with urllib.request.urlopen(request) as response:
+                  return json.load(response)
+
+          issues = api("GET", f"/repos/{repo}/issues?state=open&per_page=100")
+          existing = [
+              issue
+              for issue in issues
+              if issue.get("title") == "Dependency upgrade failing" and "pull_request" not in issue
+          ]
+          if existing:
+              number = existing[0]["number"]
+              api("PATCH", f"/repos/{repo}/issues/{number}", {"body": body})
+              print(f"updated issue #{number}")
+          else:
+              created = api(
+                  "POST", f"/repos/{repo}/issues", {"title": "Dependency upgrade failing", "body": body}
+              )
+              print(f"opened issue #{created['number']}")
+          PY
