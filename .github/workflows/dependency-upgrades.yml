@@ -125,7 +125,6 @@ jobs:
             && latest_ax25sdl="$(cat "$out/latest_ax25sdl")" \
             && latest_modem_host="$(cat "$out/latest_modem_host")" \
             && run_step "update ax25sdl constraint" sed -i -E "s|^(  ax25sdl:) .*|\1 ^${latest_ax25sdl}|" packages/ax25/pubspec.yaml \
-            && run_step "update modem_host constraint (ax25)" sed -i -E "s|^(  modem_host:) .*|\1 ^${latest_modem_host}|" packages/ax25/pubspec.yaml \
             && run_step "update modem_host constraint (ax25_ble)" sed -i -E "s|^(  modem_host:) .*|\1 ^${latest_modem_host}|" packages/ax25_ble/pubspec.yaml \
             && run_step "dart pub upgrade" dart pub upgrade \
             && run_step "flutter pub upgrade (ax25_ble)" in_dir packages/ax25_ble flutter pub upgrade \
@@ -142,34 +141,70 @@ jobs:
 
           if [ "$attempt1_ok" -eq 1 ]; then
             outcome="green"
+            attempt="1"
           else
             git reset --hard HEAD
             git clean -fd
             attempt_log="$out/attempt2.log"
             : > "$attempt_log"
             failed=""
+            attempt2_ok=0
             if run_step "dart pub upgrade" dart pub upgrade \
               && run_step "flutter pub upgrade (ax25_ble)" in_dir packages/ax25_ble flutter pub upgrade \
               && run_step "sync traces" tool/sync_traces.sh \
               && run_checks
             then
+              attempt2_ok=1
+            fi
+            cp pubspec.lock "$out/attempt2_root.lock"
+            cp packages/ax25_ble/pubspec.lock "$out/attempt2_ble.lock"
+            cp packages/ax25/pubspec.yaml "$out/attempt2_ax25_pubspec.yaml"
+            cp packages/ax25_ble/pubspec.yaml "$out/attempt2_ble_pubspec.yaml"
+            printf '%s\n' "$failed" > "$out/attempt2_failed"
+            attempt="2"
+            if [ "$attempt2_ok" -eq 1 ]; then
               outcome="green"
             else
               outcome="red"
-              cp pubspec.lock "$out/attempt2_root.lock"
-              cp packages/ax25_ble/pubspec.lock "$out/attempt2_ble.lock"
-              printf '%s\n' "$failed" > "$out/attempt2_failed"
             fi
           fi
 
           echo "outcome=$outcome" >> "$GITHUB_OUTPUT"
+          echo "attempt=$attempt" >> "$GITHUB_OUTPUT"
           if [ "$outcome" = "green" ]; then
-            echo "Dependency checks passed"
+            echo "Dependency checks passed (attempt $attempt)"
           else
             echo "Dependency checks failed"
           fi
 
+      - name: Raise or update blocked version issues
+        if: steps.bump.outputs.outcome == 'green' && steps.bump.outputs.attempt == '2'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 tool/upgrade_issues.py \
+            --state "$RUNNER_TEMP/upgrade" \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-url "$RUN_URL" \
+            blocked
+
+      - name: Raise or update failure issue
+        if: steps.bump.outputs.outcome == 'red'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 tool/upgrade_issues.py \
+            --state "$RUNNER_TEMP/upgrade" \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-url "$RUN_URL" \
+            failed
+
       - name: Commit green upgrades to main
+        id: commit
         if: steps.bump.outputs.outcome == 'green'
         shell: bash
         run: |
@@ -237,7 +272,7 @@ jobs:
                   "packages/ax25/pubspec.yaml",
                   out / "old_ax25_pubspec.yaml",
                   Path("packages/ax25/pubspec.yaml"),
-                  ("ax25sdl", "modem_host"),
+                  ("ax25sdl",),
               ),
               (
                   "packages/ax25_ble/pubspec.yaml",
@@ -264,161 +299,41 @@ jobs:
                   lines.append(f"- {label}: {name} {before} -> {after}")
           (out / "commit_message.txt").write_text("\n".join(lines) + "\n")
           PY
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A -- "${paths[@]}"
-          git commit -F "$out/commit_message.txt"
-          git push origin HEAD:main
+          {
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A -- "${paths[@]}"
+            git commit -F "$out/commit_message.txt"
+            git push origin HEAD:main
+          } 2>&1 | tee "$out/commit.log"
 
-      - name: Raise or update failure issue
-        if: steps.bump.outputs.outcome == 'red'
+      - name: Close fixed issues
+        if: steps.bump.outputs.outcome == 'green'
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/run/${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ATTEMPT: ${{ steps.bump.outputs.attempt }}
         run: |
-          python3 - "$RUNNER_TEMP/upgrade" <<'PY'
-          import json
-          import os
-          import re
-          import sys
-          import urllib.request
-          from pathlib import Path
+          python3 tool/upgrade_issues.py \
+            --state "$RUNNER_TEMP/upgrade" \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-url "$RUN_URL" \
+            close --attempt "$ATTEMPT"
 
-          out = Path(sys.argv[1])
-
-          def lock_versions(path):
-              versions = {}
-              in_packages = False
-              current = None
-              for line in path.read_text().splitlines():
-                  if line.startswith("packages:"):
-                      in_packages = True
-                      continue
-                  if in_packages and line.startswith("sdks:"):
-                      break
-                  if not in_packages:
-                      continue
-                  match = re.match(r"^  ([^ :]+):$", line)
-                  if match:
-                      current = match.group(1)
-                      continue
-                  if current:
-                      match = re.match(r"^    version: (.+)$", line)
-                      if match:
-                          versions[current] = match.group(1).strip().strip('"')
-              return versions
-
-          def constraint(path, name):
-              for line in path.read_text().splitlines():
-                  match = re.match(r"^\s*" + re.escape(name) + r":\s*(.+?)\s*$", line)
-                  if match:
-                      return match.group(1)
-              return None
-
-          def read_optional(path):
-              text = path.read_text().strip() if path.exists() else ""
-              return text or "unknown"
-
-          old_root = lock_versions(out / "old_root.lock")
-          old_ble = lock_versions(out / "old_ble.lock")
-          latest_ax25sdl = read_optional(out / "latest_ax25sdl")
-          latest_modem_host = read_optional(out / "latest_modem_host")
-          old_ax25sdl = old_root.get("ax25sdl") or old_ble.get("ax25sdl")
-
-          def attempt_lines(number):
-              if number == 1:
-                  root = lock_versions(out / "attempt1_root.lock")
-                  ble = lock_versions(out / "attempt1_ble.lock")
-                  ax25_pubspec = out / "attempt1_ax25_pubspec.yaml"
-                  ble_pubspec = out / "attempt1_ble_pubspec.yaml"
-              else:
-                  root = lock_versions(out / "attempt2_root.lock")
-                  ble = lock_versions(out / "attempt2_ble.lock")
-                  ax25_pubspec = Path("packages/ax25/pubspec.yaml")
-                  ble_pubspec = Path("packages/ax25_ble/pubspec.yaml")
-              changed = {}
-              for old, new in ((old_root, root), (old_ble, ble)):
-                  for name in sorted(set(old) | set(new)):
-                      if old.get(name) != new.get(name):
-                          changed[name] = (old.get(name), new.get(name))
-              lines = [
-                  f"- failed step: {read_optional(out / f'attempt{number}_failed') or 'unknown'}",
-                  f"- newest published: ax25sdl {latest_ax25sdl}, modem_host {latest_modem_host}",
-                  f"- constraints in packages/ax25: ax25sdl {constraint(ax25_pubspec, 'ax25sdl')}, "
-                  f"modem_host {constraint(ax25_pubspec, 'modem_host')}",
-                  f"- constraints in packages/ax25_ble: modem_host {constraint(ble_pubspec, 'modem_host')}",
-              ]
-              if changed:
-                  lines.append(
-                      "- resolved versions: "
-                      + ", ".join(
-                          f"{name} {before or 'none'} -> {after or 'none'}"
-                          for name, (before, after) in sorted(changed.items())
-                      )
-                  )
-              else:
-                  lines.append("- resolved versions: unchanged")
-              return lines
-
-          lines = [
-              "Automated dependency upgrade failed.",
-              "",
-              f"Run: {os.environ['RUN_URL']}",
-              "",
-              "Attempt 1 (move ax25sdl and modem_host constraints to newest published versions):",
-              *attempt_lines(1),
-              "",
-              "Attempt 2 (within existing constraints):",
-              *attempt_lines(2),
-              "",
-              "Last 50 log lines (attempt 2):",
-              "```",
-          ]
-          log_lines = (out / "attempt2.log").read_text().splitlines()[-50:]
-          lines.extend(line.replace("```", "~~~") for line in log_lines)
-          lines.append("```")
-
-          moved_ax25sdl = latest_ax25sdl not in ("unknown", old_ax25sdl)
-          resolved_ax25sdl = lock_versions(out / "attempt2_root.lock").get("ax25sdl")
-          if moved_ax25sdl or resolved_ax25sdl != old_ax25sdl:
-              lines.extend([
-                  "",
-                  "A compile error in the link layer after an ax25sdl bump usually means new spec "
-                  "vocabulary: update the Dart link layer for the new SDL vocabulary.",
-              ])
-          body = "\n".join(lines) + "\n"
-
-          token = os.environ["GITHUB_TOKEN"]
-          repo = os.environ["GITHUB_REPOSITORY"]
-
-          def api(method, path, payload=None):
-              headers = {
-                  "Authorization": f"Bearer {token}",
-                  "Accept": "application/vnd.github+json",
-                  "X-GitHub-Api-Version": "2022-11-28",
-                  "Content-Type": "application/json",
-              }
-              data = None if payload is None else json.dumps(payload).encode()
-              request = urllib.request.Request(
-                  f"https://api.github.com{path}", data=data, headers=headers, method=method
-              )
-              with urllib.request.urlopen(request) as response:
-                  return json.load(response)
-
-          issues = api("GET", f"/repos/{repo}/issues?state=open&per_page=100")
-          existing = [
-              issue
-              for issue in issues
-              if issue.get("title") == "Dependency upgrade failing" and "pull_request" not in issue
-          ]
-          if existing:
-              number = existing[0]["number"]
-              api("PATCH", f"/repos/{repo}/issues/{number}", {"body": body})
-              print(f"updated issue #{number}")
-          else:
-              created = api(
-                  "POST", f"/repos/{repo}/issues", {"title": "Dependency upgrade failing", "body": body}
-              )
-              print(f"opened issue #{created['number']}")
-          PY
+      - name: Raise or update issue on unexpected failure
+        if: failure()
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          BUMP_OUTCOME: ${{ steps.bump.outputs.outcome }}
+          COMMIT_OUTCOME: ${{ steps.commit.outcome }}
+        run: |
+          python3 tool/upgrade_issues.py \
+            --state "$RUNNER_TEMP/upgrade" \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-url "$RUN_URL" \
+            unexpected \
+            --bump-outcome "${BUMP_OUTCOME:-}" \
+            --commit-outcome "${COMMIT_OUTCOME:-}"

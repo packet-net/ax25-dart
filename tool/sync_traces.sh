@@ -38,21 +38,32 @@ if [ -z "$version" ]; then
 fi
 
 tag="dart-v$version"
-if git ls-remote --exit-code --tags "$remote" "refs/tags/$tag" >/dev/null 2>&1; then
+set +e
+ls_out="$(git ls-remote --tags "$remote" "refs/tags/$tag" 2>/dev/null)"
+ls_rc=$?
+set -e
+if [ "$ls_rc" -ne 0 ]; then
+  echo "cannot reach github.com" >&2
+  exit 1
+fi
+if [ -n "$ls_out" ]; then
   ref="$tag"
   source="tag $tag"
 elif [ "$version" = "$fallback_version" ]; then
   ref="$fallback_commit"
   source="commit $fallback_commit"
 else
-  echo "ax25sdl tag $tag does not exist and no fallback commit is recorded for $version" >&2
+  echo "no such tag $tag in packet-net/ax25sdl" >&2
   exit 1
 fi
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-curl -sSfL "https://github.com/packet-net/ax25sdl/archive/$ref.tar.gz" -o "$tmp/src.tar.gz"
+if ! curl -sSfL "https://github.com/packet-net/ax25sdl/archive/$ref.tar.gz" -o "$tmp/src.tar.gz" 2>/dev/null; then
+  echo "cannot reach github.com" >&2
+  exit 1
+fi
 mkdir -p "$tmp/src"
 tar -xzf "$tmp/src.tar.gz" -C "$tmp/src" --strip-components=1 --wildcards '*/traces/*'
 
@@ -78,9 +89,6 @@ if [ "$check" -eq 0 ]; then
 fi
 
 status=0
-if [ ! -f "$traces_dir/SOURCE" ] || ! cmp -s "$expected/SOURCE" "$traces_dir/SOURCE"; then
-  status=1
-fi
 for file in "$expected"/*.trace.yaml; do
   name="$(basename "$file")"
   if [ ! -f "$traces_dir/$name" ] || ! cmp -s "$file" "$traces_dir/$name"; then

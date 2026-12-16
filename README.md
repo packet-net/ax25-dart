@@ -18,7 +18,7 @@ Packages are published to pub.dev from tags: `modem_host-v*`, `ax25-v*` and `ax2
 
 Dependencies between the packages are hosted version constraints (`ax25sdl: ^0.1.0`, `modem_host: ^0.1.0`), resolved from pub.dev. Publish a dependency before a package that needs its new version.
 
-`.github/workflows/dependency-upgrades.yml` runs daily at 04:23 UTC and on `workflow_dispatch`. On green it commits upgraded lockfiles, moved `ax25sdl`/`modem_host` constraints and synced golden traces to `main` as `github-actions[bot]`; on red it commits nothing and raises or updates one open `Dependency upgrade failing` issue. Releases stay manual: the workflow never changes package versions or tags. A human bumps the package version and `CHANGELOG.md`, commits, and pushes the tag.
+`.github/workflows/dependency-upgrades.yml` runs daily at 04:23 UTC and on `workflow_dispatch`. It tries moving the `ax25sdl` constraint in `packages/ax25` and the `modem_host` constraint in `packages/ax25_ble` to the newest published versions (`modem_host` in `packages/ax25` is a workspace member and is left alone). If the newest-version attempt fails but the within-constraint upgrade passes, it still commits that fallback upgrade as `github-actions[bot]` and raises or updates a per-version issue such as `ax25sdl 0.2.0 needs work`; a later green newest-version run closes it. If both attempts fail it commits nothing and raises or updates one open `Dependency upgrade failing` issue, which a later green run closes with a one-line comment and run link. Unexpected failures also update `Dependency upgrade failing`. Releases stay manual: the workflow never changes package versions or tags. A human bumps the package version and `CHANGELOG.md`, commits, and pushes the tag.
 
 ## Licence
 
