@@ -11,4 +11,5 @@ export 'src/fake_modem.dart';
 export 'src/kiss_codec.dart';
 export 'src/kiss_modem.dart';
 export 'src/link_address.dart';
-export 'src/modem.dart';
+export 'src/link_protocol.dart';
+export 'src/packet_modem.dart';

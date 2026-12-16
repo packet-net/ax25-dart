@@ -33,22 +33,28 @@ final class _TestByteLink implements ByteLink {
   }
 }
 
-final class ManualModem implements Modem {
+final class ManualModem implements PacketModem {
   ManualModem({
     this.capabilities = ModemCapabilities.plainModem,
     bool syncEvents = false,
     this.dropSynchronously = false,
-  }) : _events = StreamController<ModemEvent>.broadcast(sync: syncEvents);
+    Clock? clock,
+  })  : _clock = clock ?? SystemClock(),
+        _events = StreamController<ModemEvent>.broadcast(sync: syncEvents);
 
   @override
   final ModemCapabilities capabilities;
 
+  final Clock _clock;
   final bool dropSynchronously;
   final StreamController<ModemEvent> _events;
   final List<(int, int, SendPriority, List<int>)> sent = <(int, int, SendPriority, List<int>)>[];
   String? _identity;
   bool _closed = false;
   int _key = 1;
+
+  @override
+  Duration get now => _clock.now;
 
   @override
   Stream<ModemEvent> get events => _events.stream;
@@ -105,7 +111,7 @@ LinkStateEvent _linkState({
   required bool located,
   double? outRate,
   double? backRate,
-  int? burstRoom,
+  int burstRoom = 0,
   Duration? replyUpper,
   LinkKnowledge knowledge = LinkKnowledge.ownEstimate,
   Callsign? address,
@@ -133,7 +139,7 @@ ReceivedEvent _received(Ax25Frame frame, {Callsign? from}) => ReceivedEvent(
 
 TransmittedEvent _transmitted(int tag, {Callsign? to}) => TransmittedEvent(
       tag: tag,
-      to: LinkAddress.fromAscii((to ?? bob).toString()),
+      address: LinkAddress.fromAscii((to ?? bob).toString()),
       burst: 1,
       format: 0,
       rateBitsPerSecond: 1200,
@@ -154,7 +160,7 @@ void _completeConnect(ManualModem modem, Ax25Link link, Callsign remote) {
   modem.emit(
     TransmittedEvent(
       tag: tag,
-      to: LinkAddress.fromAscii(remote.toString()),
+      address: LinkAddress.fromAscii(remote.toString()),
       burst: 1,
       format: 0,
       rateBitsPerSecond: 1200,
@@ -184,7 +190,7 @@ void main() {
       modem.emit(
         TransmittedEvent(
           tag: sabmTag,
-          to: LinkAddress.fromAscii(bob.toString()),
+          address: LinkAddress.fromAscii(bob.toString()),
           burst: 1,
           format: 0,
           rateBitsPerSecond: 1200,
@@ -310,7 +316,7 @@ void main() {
     modem.emit(
       TransmittedEvent(
         tag: tag,
-        to: LinkAddress.fromAscii(bob.toString()),
+        address: LinkAddress.fromAscii(bob.toString()),
         burst: 1,
         format: 0,
         rateBitsPerSecond: 70400,
@@ -355,7 +361,7 @@ void main() {
       modem.emit(
         TransmittedEvent(
           tag: tag,
-          to: LinkAddress.fromAscii(bob.toString()),
+          address: LinkAddress.fromAscii(bob.toString()),
           burst: 1,
           format: 0,
           rateBitsPerSecond: 70400,
@@ -414,7 +420,7 @@ void main() {
       modem.emit(
         TransmittedEvent(
           tag: tag,
-          to: LinkAddress.fromAscii(bob.toString()),
+          address: LinkAddress.fromAscii(bob.toString()),
           burst: 1,
           format: 0,
           rateBitsPerSecond: 70400,
@@ -526,7 +532,7 @@ void main() {
     modem.emit(
       TransmittedEvent(
         tag: tag,
-        to: LinkAddress.fromAscii(bob.toString()),
+        address: LinkAddress.fromAscii(bob.toString()),
         burst: 1,
         format: 0,
         rateBitsPerSecond: 70400,
@@ -583,7 +589,7 @@ void main() {
     modem.emit(
       TransmittedEvent(
         tag: tag,
-        to: LinkAddress.fromAscii(bob.toString()),
+        address: LinkAddress.fromAscii(bob.toString()),
         burst: 1,
         format: 0,
         rateBitsPerSecond: 1200,
@@ -625,7 +631,7 @@ void main() {
     modem.emit(
       TransmittedEvent(
         tag: tag,
-        to: LinkAddress.fromAscii(bob.toString()),
+        address: LinkAddress.fromAscii(bob.toString()),
         burst: 1,
         format: 0,
         rateBitsPerSecond: 70400,
@@ -683,7 +689,7 @@ void main() {
       modem.emit(
         TransmittedEvent(
           tag: sabmTag,
-          to: LinkAddress.fromAscii(bob.toString()),
+          address: LinkAddress.fromAscii(bob.toString()),
           burst: 1,
           format: 0,
           rateBitsPerSecond: 1200,
@@ -888,7 +894,7 @@ void main() {
     }
     modem.emit(TransmittedEvent(
         tag: rnrRecord.$1,
-        to: LinkAddress.fromAscii(bob.toString()),
+        address: LinkAddress.fromAscii(bob.toString()),
         burst: 1,
         format: 0,
         rateBitsPerSecond: 1200,
@@ -1547,7 +1553,7 @@ void main() {
     modem.emit(
       TransmittedEvent(
         tag: tag,
-        to: LinkAddress.fromAscii(bob.toString()),
+        address: LinkAddress.fromAscii(bob.toString()),
         burst: 1,
         format: 0,
         rateBitsPerSecond: 12500,

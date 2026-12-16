@@ -10,7 +10,8 @@ import 'clock.dart';
 import 'events.dart';
 import 'kiss_codec.dart';
 import 'link_address.dart';
-import 'modem.dart';
+import 'link_protocol.dart';
+import 'packet_modem.dart';
 import 'validation.dart';
 
 /// Configuration for a KISS modem.
@@ -73,16 +74,19 @@ final class KissConfiguration {
   }
 }
 
-/// The reduced host interface over a KISS TNC.
+/// A KISS TNC behind the host interface.
 ///
-/// KISS runs over any [ByteLink]. There is no cancel, no ChannelBusy, no
-/// PathReport and one fixed [LinkStateEvent] built from the configuration.
-/// Addresses are accepted and ignored. Expedited datagrams go ahead of queued
-/// ordinary ones in this shim's own queue only.
+/// Reports [ModemCapabilities.plainModem], with
+/// [ModemCapabilities.exactTransmitted] true only when ACKMODE is on. KISS
+/// runs over any [ByteLink]. There is no cancel, no ChannelBusy, no
+/// PathReport, no receiving bracket, no congestion and no occupancy, and one
+/// fixed [LinkStateEvent] built from the configuration. Addresses are
+/// accepted and ignored. Expedited datagrams go ahead of queued ordinary ones
+/// in this shim's own queue only.
 ///
 /// The callsign given to [setIdentity] is validated and stored but is not put
 /// on the air: a KISS TNC does its own identification or none.
-final class KissModem implements Modem {
+final class KissModem implements PacketModem {
   KissModem({
     required ByteLink link,
     this.configuration = const KissConfiguration(),
@@ -115,7 +119,7 @@ final class KissModem implements Modem {
   final List<_KissDatagram> _expedited = <_KissDatagram>[];
   final List<_KissDatagram> _ordinary = <_KissDatagram>[];
   final Map<int, List<_KissPendingAck>> _pendingAcks = <int, List<_KissPendingAck>>{};
-  final Set<LinkAddress> _sentTo = <LinkAddress>{};
+  final Map<int, LinkAddress> _sentToByKey = <int, LinkAddress>{};
 
   Future<void> _writeTail = Future<void>.value();
   Future<void>? _linkCloseFuture;
@@ -127,24 +131,27 @@ final class KissModem implements Modem {
   int _nextBurst = 0;
   String? _callsign;
 
-  /// The fixed capabilities of a KISS shim: no cancel, no ChannelBusy, no
-  /// PathReport, no receiving bracket, one fixed LinkState, and exact
-  /// transmitted only with ACKMODE.
+  /// The fixed capabilities of a KISS shim: plain modem capabilities, with
+  /// exact transmitted only with ACKMODE.
   @override
   late final ModemCapabilities capabilities = ModemCapabilities(
     adaptive: false,
     exactTransmitted: configuration.ackMode,
     cancel: false,
     channelBusy: false,
+    receivingBracket: false,
+    replyWait: false,
     pathReport: false,
     burstNotDecoded: false,
+    congestion: false,
     occupancy: false,
-    overheard: false,
-    modemSent: false,
     expeditedFirstSlot: false,
-    identified: false,
-    receivingBracket: false,
+    senderAddress: false,
+    quality: false,
   );
+
+  @override
+  Duration get now => _clock.now;
 
   @override
   Stream<ModemEvent> get events => _events.stream;
@@ -184,6 +191,7 @@ final class KissModem implements Modem {
         knowledge: LinkKnowledge.configured,
         age: Duration.zero,
         gone: false,
+        burstRoom: configuration.datagramRoom,
       );
 
   @override
@@ -207,12 +215,20 @@ final class KissModem implements Modem {
     if (bytes.length > configuration.datagramRoom) {
       return SendTooLarge(size: bytes.length, maximumRoom: configuration.datagramRoom);
     }
-    if (!to.isEveryone && _sentTo.add(to)) {
-      _emit(_fixedLinkState(to));
+    var resolved = to;
+    if (!to.isEveryone) {
+      final existing = _sentToByKey[to.key];
+      if (existing == null) {
+        _sentToByKey[to.key] = to;
+        resolved = to;
+        _emit(_fixedLinkState(to));
+      } else {
+        resolved = existing;
+      }
     }
     final item = _KissDatagram(
       datagram: bytes,
-      to: to,
+      to: resolved,
       tag: tag,
       expedited: priority == SendPriority.expedited,
     );
@@ -230,7 +246,7 @@ final class KissModem implements Modem {
   @override
   List<LinkStateEvent> snapshot() {
     final result = <LinkStateEvent>[];
-    for (final address in _sentTo) {
+    for (final address in _sentToByKey.values) {
       result.add(_fixedLinkState(address));
     }
     return result;
@@ -363,12 +379,14 @@ final class KissModem implements Modem {
     _emit(
       TransmittedEvent(
         tag: item.tag,
-        to: item.to,
+        address: item.to,
         burst: burst,
         format: configuration.format,
         rateBitsPerSecond: configuration.rateBitsPerSecond,
         airtime: _airtimeFor(item.datagram.length),
         time: _clock.now,
+        replyWaitTypical: Duration.zero,
+        replyWaitUpper: Duration.zero,
       ),
     );
   }
@@ -411,8 +429,9 @@ final class KissModem implements Modem {
         ReceivedEvent(
           datagram: Uint8List.fromList(frame.payload),
           from: null,
-          protocol: 0x00,
+          protocol: LinkProtocol.ax25Frame,
           addressing: Addressing.unknown,
+          forAddress: null,
           qualityDb: null,
         ),
       );

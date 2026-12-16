@@ -54,9 +54,9 @@ Tuning at(
       replyUpperSeconds: replyUpper,
     ));
 
-TransmittedEvent transmitted({Duration? replyWaitUpper, double rate = 70400}) => TransmittedEvent(
+TransmittedEvent transmitted({Duration replyWaitUpper = Duration.zero, double rate = 70400}) => TransmittedEvent(
       tag: 1,
-      to: LinkAddress.fromAscii('M0XYZ'),
+      address: LinkAddress.fromAscii('M0XYZ'),
       burst: 1,
       format: 0,
       rateBitsPerSecond: rate,
@@ -148,6 +148,15 @@ void main() {
     expect(LinkTuner.peerDecodeFactor, 1.5);
     expect(at(70.4, 70.4).t1v, timerAt70400);
     expect(at(70.4, 0.25).t1v, timerAt250);
+  });
+
+  test('A_zero_or_negative_link_state_reply_wait_gives_first_contact', () {
+    for (final replyWait in <double>[0.0, -0.5]) {
+      expect(
+        tune(linkState(located: true, outRate: 70400, backRate: 70400, replyUpperSeconds: replyWait)),
+        const Tuning(1, Duration(seconds: 30)),
+      );
+    }
   });
 
   test('The_timer_follows_the_rate_back_only', () {

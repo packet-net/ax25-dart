@@ -109,14 +109,17 @@ Future<(Ax25Session, List<Ax25Session>)> _connect(
 
 List<int> _pattern(int length, int seed) => <int>[for (var i = 0; i < length; i++) (i * 31 + seed) & 0xff];
 
-final class _RecordingModem implements Modem {
+final class _RecordingModem implements PacketModem {
   _RecordingModem(this._inner);
 
-  final Modem _inner;
+  final PacketModem _inner;
   final List<Ax25Frame> sentFrames = <Ax25Frame>[];
 
   @override
   ModemCapabilities get capabilities => _inner.capabilities;
+
+  @override
+  Duration get now => _inner.now;
 
   @override
   Stream<ModemEvent> get events => _inner.events;
@@ -167,7 +170,7 @@ final class _RecordingModem implements Modem {
   Future<void> close() => _inner.close();
 }
 
-final class _EventFaultModem implements Modem {
+final class _EventFaultModem implements PacketModem {
   _EventFaultModem(this._inner) {
     _innerSubscription = _inner.events.listen(
       (event) {
@@ -179,7 +182,7 @@ final class _EventFaultModem implements Modem {
     );
   }
 
-  final Modem _inner;
+  final PacketModem _inner;
   final StreamController<ModemEvent> _events = StreamController<ModemEvent>.broadcast();
   late final StreamSubscription<ModemEvent> _innerSubscription;
 
@@ -189,6 +192,9 @@ final class _EventFaultModem implements Modem {
 
   @override
   ModemCapabilities get capabilities => _inner.capabilities;
+
+  @override
+  Duration get now => _inner.now;
 
   @override
   Stream<ModemEvent> get events => _events.stream;

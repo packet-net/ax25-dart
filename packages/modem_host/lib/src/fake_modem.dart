@@ -8,7 +8,7 @@ import 'capabilities.dart';
 import 'clock.dart';
 import 'events.dart';
 import 'link_address.dart';
-import 'modem.dart';
+import 'packet_modem.dart';
 import 'validation.dart';
 
 /// An in-memory fake modem for host tests, on an injectable clock.
@@ -18,11 +18,14 @@ import 'validation.dart';
 /// configurable per address, airtime is configurable, drops can be injected,
 /// cancellation works, and [pairWith] connects two fakes so one side's
 /// transmitted datagrams arrive at the other as [ReceivedEvent]s bracketed by
-/// [ReceivingEvent] and [BurstFinishedEvent].
+/// [ReceivingEvent] and [BurstFinishedEvent] when the receiving modem reports
+/// [ModemCapabilities.receivingBracket].
 ///
-/// The fake does not simulate channel access, reports, occupancy or
-/// overhearing; it is for testing hosts against the host interface.
-final class FakeModem implements Modem {
+/// The fake obeys the capability fields it declares: cancellation, congestion,
+/// receiving brackets, sender addresses, quality and reply waits. It does not
+/// simulate channel access, reports, occupancy or overhearing; it is for
+/// testing hosts against the host interface.
+final class FakeModem implements PacketModem {
   FakeModem({
     required Clock clock,
     this.capabilities = ModemCapabilities.adaptiveModem,
@@ -59,10 +62,10 @@ final class FakeModem implements Modem {
       final full = checked != null && count >= checked;
       if (full) {
         if (_fullAddresses.add(address)) {
-          _emit(CongestionEvent(address: address, writable: false));
+          _emitCongestion(address, writable: false);
         }
       } else if (_fullAddresses.remove(address)) {
-        _emit(CongestionEvent(address: address, writable: true));
+        _emitCongestion(address, writable: true);
       }
     }
   }
@@ -108,7 +111,16 @@ final class FakeModem implements Modem {
   int _nextBurst = 0;
 
   @override
+  Duration get now => _clock.now;
+
+  @override
   Stream<ModemEvent> get events => _events.stream;
+
+  void _emitCongestion(LinkAddress address, {required bool writable}) {
+    if (capabilities.congestion) {
+      _emit(CongestionEvent(address: address, writable: writable));
+    }
+  }
 
   /// The callsign given by the host, or null before [setIdentity].
   String? get callsign => _callsign;
@@ -184,8 +196,9 @@ final class FakeModem implements Modem {
   /// Configures the link state for [address] and raises [LinkStateEvent] if
   /// the host has already sent to it.
   ///
-  /// Lowering [datagramRoom] drops queued datagrams for the address that no
-  /// longer fit with [DropReason.noLongerFits].
+  /// [burstRoom] defaults to [datagramRoom] when omitted. Lowering
+  /// [datagramRoom] drops queued datagrams for the address that no longer fit
+  /// with [DropReason.noLongerFits].
   void configureLink(
     LinkAddress address, {
     required int format,
@@ -198,6 +211,9 @@ final class FakeModem implements Modem {
     Duration? replyWaitTypical,
     Duration? replyWaitUpper,
   }) {
+    if (_closed) {
+      return;
+    }
     if (address.isEveryone) {
       throw ArgumentError.value(address, 'address', 'Everyone has no link state.');
     }
@@ -227,17 +243,21 @@ final class FakeModem implements Modem {
     if (replyWaitUpper != null && replyWaitUpper.isNegative) {
       throw ArgumentError.value(replyWaitUpper, 'replyWaitUpper', 'A reply wait must not be negative.');
     }
+    if (replyWaitTypical != null && replyWaitUpper != null && replyWaitUpper < replyWaitTypical) {
+      throw ArgumentError.value(
+          replyWaitUpper, 'replyWaitUpper', 'The upper reply wait must not be below the typical one.');
+    }
     final resolved = _registerAddress(address);
     final next = _FakeLink(
       format: format,
       rateBitsPerSecond: rateBitsPerSecond,
       recommendedRateBitsPerSecond: recommendedRateBitsPerSecond,
       datagramRoom: datagramRoom,
-      knowledge: knowledge,
+      knowledge: capabilities.adaptive ? knowledge : LinkKnowledge.configured,
       located: true,
       gone: false,
       updatedAt: _clock.now,
-      burstRoom: burstRoom,
+      burstRoom: burstRoom ?? datagramRoom,
       pathState: pathState,
       replyWaitTypical: replyWaitTypical,
       replyWaitUpper: replyWaitUpper,
@@ -248,7 +268,7 @@ final class FakeModem implements Modem {
     }
     _links[resolved] = next;
     if (_sentTo.contains(resolved)) {
-      _emit(next.toEvent(resolved, _clock.now));
+      _emit(next.toEvent(resolved, _clock.now, replyWait: capabilities.replyWait));
     }
     _dropQueuedWhere(
       (entry) => _sameAddress(entry.to, resolved) && entry.datagram.length > datagramRoom,
@@ -258,8 +278,13 @@ final class FakeModem implements Modem {
 
   /// Marks [address] forgotten: not located, gone, with no format or rate.
   ///
-  /// Queued datagrams for the address are dropped with [DropReason.forgotten].
+  /// Datagrams already queued for the address are not dropped: a modem that
+  /// has forgotten where an address lives still sends its traffic to everyone
+  /// marked for that address.
   void forgetLink(LinkAddress address) {
+    if (_closed) {
+      return;
+    }
     if (address.isEveryone) {
       throw ArgumentError.value(address, 'address', 'Everyone has no link state.');
     }
@@ -275,6 +300,7 @@ final class FakeModem implements Modem {
         located: false,
         gone: true,
         updatedAt: _clock.now,
+        burstRoom: defaultDatagramRoom,
         pathState: LinkPathState.gone,
       );
       return;
@@ -288,16 +314,13 @@ final class FakeModem implements Modem {
       located: false,
       gone: true,
       updatedAt: _clock.now,
+      burstRoom: defaultDatagramRoom,
       pathState: LinkPathState.gone,
     );
     _links[resolved] = next;
     if (_sentTo.contains(resolved)) {
-      _emit(next.toEvent(resolved, _clock.now));
+      _emit(next.toEvent(resolved, _clock.now, replyWait: capabilities.replyWait));
     }
-    _dropQueuedWhere(
-      (entry) => _sameAddress(entry.to, resolved),
-      DropReason.forgotten,
-    );
   }
 
   /// The next [count] accepted datagrams are dropped with [reason] after
@@ -326,10 +349,11 @@ final class FakeModem implements Modem {
       rateBitsPerSecond: defaultRateBitsPerSecond,
       recommendedRateBitsPerSecond: defaultRateBitsPerSecond,
       datagramRoom: defaultDatagramRoom,
-      knowledge: LinkKnowledge.ownEstimate,
+      knowledge: capabilities.adaptive ? LinkKnowledge.ownEstimate : LinkKnowledge.configured,
       located: true,
       gone: false,
       updatedAt: _clock.now,
+      burstRoom: defaultDatagramRoom,
     );
     _links[address] = created;
     return created;
@@ -364,7 +388,7 @@ final class FakeModem implements Modem {
       return const SendQueueFull();
     }
     if (!resolved.isEveryone && _sentTo.add(resolved)) {
-      _emit(link.toEvent(resolved, _clock.now));
+      _emit(link.toEvent(resolved, _clock.now, replyWait: capabilities.replyWait));
     }
     final entry = _QueuedDatagram(
       datagram: bytes,
@@ -421,7 +445,7 @@ final class FakeModem implements Modem {
     _queuedCounts[address] = count;
     final limit = maxQueuedPerAddress;
     if (limit != null && count >= limit && _fullAddresses.add(address)) {
-      _emit(CongestionEvent(address: address, writable: false));
+      _emitCongestion(address, writable: false);
     }
   }
 
@@ -436,7 +460,7 @@ final class FakeModem implements Modem {
       final limit = maxQueuedPerAddress;
       if (limit == null || count < limit) {
         _fullAddresses.remove(address);
-        _emit(CongestionEvent(address: address, writable: true));
+        _emitCongestion(address, writable: true);
       }
     }
   }
@@ -445,6 +469,11 @@ final class FakeModem implements Modem {
     final link = entry.to.isEveryone ? null : _linkFor(entry.to);
     final format = link?.format ?? defaultFormat;
     final rate = link?.rateBitsPerSecond ?? defaultRateBitsPerSecond;
+    final located = link?.located ?? true;
+    final addressing = entry.to.isEveryone
+        ? Addressing.toEveryone
+        : (located ? Addressing.toThisStation : Addressing.forAddressNotYetLocated);
+    final forAddress = addressing == Addressing.forAddressNotYetLocated ? LinkAddress.fromKey(entry.to.key) : null;
     final burst = _ActiveBurst(
       entry,
       format,
@@ -453,6 +482,8 @@ final class FakeModem implements Modem {
       _nextBurst,
       link?.replyWaitTypical,
       link?.replyWaitUpper,
+      addressing,
+      forAddress,
     );
     _nextBurst = (_nextBurst + 1) & 0x0F;
     _active = burst;
@@ -462,7 +493,10 @@ final class FakeModem implements Modem {
       final fromKey = LinkAddress.fromKey(entry.from.key);
       burst.receiver = other;
       burst.receiverFrom = fromKey;
-      other._emit(ReceivingEvent(from: fromKey, expectedEnd: _clock.now + airtime));
+      if (other.capabilities.receivingBracket) {
+        burst.receiverBracket = true;
+        other._emit(ReceivingEvent(from: fromKey, expectedEnd: _clock.now + airtime));
+      }
     }
   }
 
@@ -476,29 +510,33 @@ final class FakeModem implements Modem {
     _emit(
       TransmittedEvent(
         tag: entry.tag,
-        to: entry.to,
+        address: entry.to,
         burst: burst.burst,
         format: burst.format,
         rateBitsPerSecond: burst.rateBitsPerSecond,
         airtime: burst.airtime,
         time: _clock.now,
-        replyWaitTypical: burst.replyWaitTypical,
-        replyWaitUpper: burst.replyWaitUpper,
+        replyWaitTypical: capabilities.replyWait ? (burst.replyWaitTypical ?? Duration.zero) : Duration.zero,
+        replyWaitUpper: capabilities.replyWait ? (burst.replyWaitUpper ?? Duration.zero) : Duration.zero,
       ),
     );
     final receiver = burst.receiver;
     if (receiver != null && !receiver._closed) {
       final from = burst.receiverFrom;
+      final senderAddress = receiver.capabilities.senderAddress;
       receiver._emit(
         ReceivedEvent(
           datagram: Uint8List.fromList(entry.datagram),
-          from: from,
+          from: senderAddress ? from : null,
           protocol: entry.protocol,
-          addressing: entry.to.isEveryone ? Addressing.toEveryone : Addressing.toThisStation,
-          qualityDb: receiver.receiveQualityDb,
+          addressing: senderAddress ? burst.addressing : Addressing.unknown,
+          forAddress: senderAddress ? burst.forAddress : null,
+          qualityDb: receiver.capabilities.quality ? receiver.receiveQualityDb : null,
         ),
       );
-      receiver._emit(BurstFinishedEvent(from: from, decoded: true));
+      if (burst.receiverBracket) {
+        receiver._emit(BurstFinishedEvent(from: from, decoded: true));
+      }
     }
     _pumpNext();
   }
@@ -631,7 +669,7 @@ final class FakeModem implements Modem {
       active.timer?.cancel();
       drops.add(active.entry);
       final receiver = active.receiver;
-      if (receiver != null && !receiver._closed) {
+      if (receiver != null && !receiver._closed && active.receiverBracket) {
         receiver._emit(BurstFinishedEvent(from: active.receiverFrom, decoded: false));
       }
     }
@@ -659,7 +697,7 @@ final class FakeModem implements Modem {
     final now = _clock.now;
     final result = <LinkStateEvent>[];
     for (final address in _sentTo) {
-      result.add(_linkFor(address).toEvent(address, now));
+      result.add(_linkFor(address).toEvent(address, now, replyWait: capabilities.replyWait));
     }
     return result;
   }
@@ -675,7 +713,7 @@ final class _FakeLink {
     required this.located,
     required this.gone,
     required this.updatedAt,
-    this.burstRoom,
+    required this.burstRoom,
     this.pathState,
     this.replyWaitTypical,
     this.replyWaitUpper,
@@ -689,7 +727,7 @@ final class _FakeLink {
   final bool located;
   final bool gone;
   final Duration updatedAt;
-  final int? burstRoom;
+  final int burstRoom;
   final LinkPathState? pathState;
   final Duration? replyWaitTypical;
   final Duration? replyWaitUpper;
@@ -707,8 +745,9 @@ final class _FakeLink {
       replyWaitTypical == other.replyWaitTypical &&
       replyWaitUpper == other.replyWaitUpper;
 
-  LinkStateEvent toEvent(LinkAddress address, Duration now) {
-    final age = now >= updatedAt ? now - updatedAt : Duration.zero;
+  LinkStateEvent toEvent(LinkAddress address, Duration now, {required bool replyWait}) {
+    final age =
+        knowledge == LinkKnowledge.configured ? Duration.zero : (now >= updatedAt ? now - updatedAt : Duration.zero);
     return LinkStateEvent(
       address: address,
       located: located,
@@ -721,8 +760,8 @@ final class _FakeLink {
       gone: gone,
       burstRoom: burstRoom,
       pathState: pathState,
-      replyWaitTypical: replyWaitTypical,
-      replyWaitUpper: replyWaitUpper,
+      replyWaitTypical: replyWait && located ? (replyWaitTypical ?? Duration.zero) : null,
+      replyWaitUpper: replyWait && located ? (replyWaitUpper ?? Duration.zero) : null,
     );
   }
 }
@@ -757,18 +796,23 @@ final class _ActiveBurst {
     this.burst,
     this.replyWaitTypical,
     this.replyWaitUpper,
+    this.addressing,
+    this.forAddress,
   );
 
   final _QueuedDatagram entry;
-  final int format;
+  final int? format;
   final double rateBitsPerSecond;
   final Duration airtime;
   final int burst;
   final Duration? replyWaitTypical;
   final Duration? replyWaitUpper;
+  final Addressing addressing;
+  final LinkAddress? forAddress;
   ClockTimer? timer;
   FakeModem? receiver;
   LinkAddress? receiverFrom;
+  bool receiverBracket = false;
 }
 
 final class _ScheduledDrop {

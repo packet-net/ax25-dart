@@ -55,7 +55,7 @@ link multiplexer machines. Actions, guards and events come from the tables'
 closed enums; the dispatcher and guard evaluator switch exhaustively over
 them.
 
-- `Ax25Host` owns one `Modem`, calls `setIdentity(identity)` once at
+- `Ax25Host` owns one `PacketModem`, calls `setIdentity(identity)` once at
   construction, subscribes to its single event stream and creates lower-level
   `Ax25Link` objects with `addLink`. Optional `localCallsigns` add other
   destination callsigns the host answers transiently, optional
@@ -147,8 +147,9 @@ them.
   `fullBurst = max(2.5 s, ((256 + 17 + 2) * 8 / backRate) + 0.5 s)`.
   It starts with first-contact tuning before any `LinkStateEvent` and with an
   empty modem snapshot. On `Transmitted` the timer is recomputed from that
-  burst's own `replyWaitUpper` and the back rate; a later link state cannot
-  shorten a per-burst timer. The link is retuned once the connect dispatch
+  burst's own `replyWaitUpper` and the back rate; a zero reply wait (a modem
+  without the `replyWait` capability) leaves the timer alone, and a later
+  link state cannot shorten a per-burst timer. The link is retuned once the connect dispatch
   has finished and the state is `Connected`, after the table's connect-time
   writes, from the newest link state (first contact when none has arrived).
 - Host-interface timer holds: T1, T3 and TM201 are held while the channel is
@@ -201,7 +202,7 @@ decide.
 
 ## Sessions and listening
 
-`Ax25Station` owns one `Modem` and one or more callsigns. The first callsign
+`Ax25Station` owns one `PacketModem` and one or more callsigns. The first callsign
 is the modem identity; additional callsigns are other local addresses. It
 wraps `Ax25Host` and adds connected sessions, a listener and UI frames. All
 timers, retries and link tuning still come from the link layer.

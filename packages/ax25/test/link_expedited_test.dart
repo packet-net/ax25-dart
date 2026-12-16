@@ -14,7 +14,7 @@ final class SentRecord {
   final Ax25Frame frame;
 }
 
-final class RecordingModem implements Modem {
+final class RecordingModem implements PacketModem {
   RecordingModem(this._fake);
 
   final FakeModem _fake;
@@ -22,6 +22,9 @@ final class RecordingModem implements Modem {
 
   @override
   ModemCapabilities get capabilities => _fake.capabilities;
+
+  @override
+  Duration get now => _fake.now;
 
   @override
   Stream<ModemEvent> get events => _fake.events;
