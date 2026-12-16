@@ -10,8 +10,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
-  issues: write
+  contents: read
 
 jobs:
   upgrade:
@@ -21,9 +20,18 @@ jobs:
       FLUTTER_VERSION: 3.47.8
       FLUTTER_SHA256: baf7dcc5a3dbba60fe863bf493a6cf203195621f7786eaa5a1bba02cd0d87dd2
     steps:
+      # GitHub-owned action. The App token is used for pushes and issue changes so tag pushes
+      # trigger publish-pub.yml; GITHUB_TOKEN pushes do not trigger workflows.
+      - name: Mint release app token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
       - uses: actions/checkout@v6
         with:
           ref: main
+          token: ${{ steps.app-token.outputs.token }}
       # Only GitHub-owned actions may run here, so the Dart SDK is fetched by hand into the
       # runner account's home, pinned, and reused across runs.
       - name: Ensure Dart
@@ -234,7 +242,7 @@ jobs:
         if: steps.bump.outputs.outcome == 'red'
         shell: bash
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           python3 tool/upgrade_issues.py \
@@ -250,6 +258,7 @@ jobs:
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/upgrade"
+          before="$(git rev-parse HEAD)"
           paths=(
             pubspec.lock
             packages/ax25/pubspec.yaml
@@ -259,6 +268,7 @@ jobs:
           )
           if [ -z "$(git status --porcelain -- "${paths[@]}")" ]; then
             echo "No dependency changes to commit"
+            echo "committed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           python3 - "$out" <<'PY'
@@ -346,13 +356,57 @@ jobs:
             git commit -F "$out/commit_message.txt"
             git push origin HEAD:main
           } 2>&1 | tee "$out/commit.log"
+          after="$(git rev-parse HEAD)"
+          echo "committed=true" >> "$GITHUB_OUTPUT"
+          echo "base=$before" >> "$GITHUB_OUTPUT"
+          echo "head=$after" >> "$GITHUB_OUTPUT"
+
+      - name: Release packages whose dependency constraints moved
+        id: release
+        if: steps.bump.outputs.outcome == 'green' && steps.commit.outcome == 'success' && steps.commit.outputs.committed == 'true'
+        shell: bash
+        env:
+          BASE: ${{ steps.commit.outputs.base }}
+          HEAD: ${{ steps.commit.outputs.head }}
+        run: |
+          set -euo pipefail
+          python3 tool/auto_release.py \
+            --base "$BASE" \
+            --head "$HEAD" \
+            --state-dir "$RUNNER_TEMP/upgrade" 2>&1 | tee "$RUNNER_TEMP/upgrade/release.log"
+
+      - name: Raise or update release failure issues
+        if: ${{ failure() && steps.release.outcome == 'failure' }}
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 tool/upgrade_issues.py \
+            --state "$RUNNER_TEMP/upgrade" \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-url "$RUN_URL" \
+            release-failed
+
+      - name: Close fixed release failure issues
+        if: ${{ !cancelled() && steps.release.outcome != 'skipped' }}
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 tool/upgrade_issues.py \
+            --state "$RUNNER_TEMP/upgrade" \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-url "$RUN_URL" \
+            release-ok
 
       - name: Raise or update blocked version issues
-        if: steps.commit.outcome == 'success' && steps.bump.outputs.outcome == 'green' && steps.bump.outputs.attempt == '2'
+        if: ${{ !cancelled() && steps.commit.outcome == 'success' && steps.bump.outputs.outcome == 'green' && steps.bump.outputs.attempt == '2' }}
         continue-on-error: true
         shell: bash
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           python3 tool/upgrade_issues.py \
@@ -362,10 +416,10 @@ jobs:
             blocked
 
       - name: Close fixed issues
-        if: steps.bump.outputs.outcome == 'green'
+        if: ${{ !cancelled() && steps.bump.outputs.outcome == 'green' && steps.commit.outcome == 'success' }}
         shell: bash
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           ATTEMPT: ${{ steps.bump.outputs.attempt }}
         run: |
@@ -379,7 +433,7 @@ jobs:
         if: failure()
         shell: bash
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           BUMP_OUTCOME: ${{ steps.bump.outputs.outcome }}
           COMMIT_OUTCOME: ${{ steps.commit.outcome }}

@@ -276,8 +276,29 @@ def make_failed_body(state, run_url):
     return "\n".join(lines) + "\n"
 
 
+def release_failure_title(tag):
+    return f"Automatic release failed: {tag}"
+
+
+def make_release_failed_body(failure, run_url, log_lines):
+    tag = failure["tag"]
+    message = failure.get("message") or "release failed"
+    lines = [
+        f"Automatic release failed for {tag}.",
+        "",
+        message,
+        "",
+        f"Run: {run_url}",
+        "",
+        "Last 50 log lines:",
+        *fenced(log_lines),
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def make_unexpected_body(state, run_url, bump_outcome, commit_outcome):
     candidates = [
+        state / "release.log",
         state / "commit.log",
         state / "attempt2.log",
         state / "attempt1.log",
@@ -338,6 +359,52 @@ def command_unexpected(args):
     print(upsert_issue(args.repo, "Dependency upgrade failing", body))
 
 
+def command_release_failed(args):
+    state = Path(args.state)
+    failures_path = state / "release_failures.json"
+    if not failures_path.exists():
+        print("no release failures")
+        return
+    failures = json.loads(failures_path.read_text())
+    if not failures:
+        print("no release failures")
+        return
+    log_lines = tail_lines(state / "release.log")
+    for failure in failures:
+        tag = failure["tag"]
+        title = release_failure_title(tag)
+        body = make_release_failed_body(failure, args.run_url, log_lines)
+        print(upsert_issue(args.repo, title, body))
+
+
+def command_release_ok(args):
+    state = Path(args.state)
+    released_path = state / "released_tags.json"
+    if not released_path.exists():
+        print("no released tags")
+        return
+    tags = set(json.loads(released_path.read_text()))
+    if not tags:
+        print("no released tags")
+        return
+    prefix = "Automatic release failed: "
+    closed = []
+    for issue in list_open_issues(args.repo):
+        if "pull_request" in issue:
+            continue
+        title = issue.get("title", "")
+        if not title.startswith(prefix):
+            continue
+        tag = title[len(prefix):]
+        if tag in tags:
+            closed.append(close_issue(args.repo, issue, f"Released {tag}: {args.run_url}"))
+    if closed:
+        for line in closed:
+            print(line)
+    else:
+        print("no release failure issues to close")
+
+
 def command_close(args):
     closed = []
     for issue in list_open_issues(args.repo):
@@ -364,6 +431,8 @@ def main():
 
     subparsers.add_parser("blocked")
     subparsers.add_parser("failed")
+    subparsers.add_parser("release-failed")
+    subparsers.add_parser("release-ok")
 
     unexpected = subparsers.add_parser("unexpected")
     unexpected.add_argument("--bump-outcome", default="")
@@ -377,6 +446,10 @@ def main():
         command_blocked(args)
     elif args.command == "failed":
         command_failed(args)
+    elif args.command == "release-failed":
+        command_release_failed(args)
+    elif args.command == "release-ok":
+        command_release_ok(args)
     elif args.command == "unexpected":
         command_unexpected(args)
     elif args.command == "close":
