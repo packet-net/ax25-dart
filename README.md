@@ -22,11 +22,11 @@ Dependencies between the packages are hosted version constraints (`ax25sdl: ^0.1
 
 After a green commit, `tool/auto_release.py` releases packages whose dependency constraints moved in that commit, in dependency order:
 
-- `ax25` is released when its `ax25sdl` or `modem_host` constraint in `packages/ax25/pubspec.yaml` moved. The bump is MINOR (0.x.0) when a constraint moved across a 0.x minor, else PATCH.
+- `ax25` is released when its `ax25sdl` or `modem_host` constraint in `packages/ax25/pubspec.yaml` moved. The bump is MINOR (0.x.0) when a moved constraint changes major or minor version (for example 0.1.0 -> 0.2.0 or 0.1.0 -> 1.0.0), else PATCH (for example 0.1.0 -> 0.1.1).
 - `ax25_ble` is released when its `modem_host` constraint in `packages/ax25_ble/pubspec.yaml` moved, with the same minor or patch rule.
 - `modem_host` has no dependencies that move this way and is never auto-released here.
 
-For each release the script bumps the package's `pubspec.yaml` version, adds a `CHANGELOG.md` entry naming the dependency versions, commits and pushes the bump to `main` with the App token, tags `<package>-v<version>` on that commit and pushes the tag, which triggers `publish-pub.yml`. A lockfile-only change releases nothing: consumers resolve `ax25sdl` themselves within `ax25`'s constraint, so a lockfile refresh within the existing constraint needs no new `ax25` version. Likewise `ax25_ble` is released only when its `modem_host` constraint moves.
+For each release the script bumps the package's `pubspec.yaml` version, adds a `CHANGELOG.md` entry naming the dependency versions, commits and pushes the bump to `main` with the App token, tags `<package>-v<version>` on that commit and pushes the tag, which triggers `publish-pub.yml`. A lockfile-only change releases nothing: consumers resolve `ax25sdl` themselves within `ax25`'s constraint, so a lockfile refresh within the existing constraint needs no new `ax25` version. Likewise `ax25_ble` is released only when its `modem_host` constraint moves. If a release fails, the workflow raises or updates an `Automatic release failed: <tag>` issue; only a successful release of that tag or a human closes it, and the ordinary green-run close step never touches it.
 
 A human still tags releases for code, documentation or feature changes, for every `modem_host` release, for the first release of a package, and whenever an automated release did not run or failed: bump the package version and `CHANGELOG.md`, commit through a PR to `main`, tag that commit and push the tag.
 

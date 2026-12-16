@@ -10,8 +10,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
-  issues: write
+  contents: read
 
 jobs:
   upgrade:
@@ -363,6 +362,7 @@ jobs:
           echo "head=$after" >> "$GITHUB_OUTPUT"
 
       - name: Release packages whose dependency constraints moved
+        id: release
         if: steps.bump.outputs.outcome == 'green' && steps.commit.outcome == 'success' && steps.commit.outputs.committed == 'true'
         shell: bash
         env:
@@ -372,10 +372,37 @@ jobs:
           set -euo pipefail
           python3 tool/auto_release.py \
             --base "$BASE" \
-            --head "$HEAD" 2>&1 | tee "$RUNNER_TEMP/upgrade/release.log"
+            --head "$HEAD" \
+            --state-dir "$RUNNER_TEMP/upgrade" 2>&1 | tee "$RUNNER_TEMP/upgrade/release.log"
+
+      - name: Raise or update release failure issues
+        if: ${{ failure() && steps.release.outcome == 'failure' }}
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 tool/upgrade_issues.py \
+            --state "$RUNNER_TEMP/upgrade" \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-url "$RUN_URL" \
+            release-failed
+
+      - name: Close fixed release failure issues
+        if: ${{ !cancelled() && steps.release.outcome != 'skipped' }}
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 tool/upgrade_issues.py \
+            --state "$RUNNER_TEMP/upgrade" \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-url "$RUN_URL" \
+            release-ok
 
       - name: Raise or update blocked version issues
-        if: steps.commit.outcome == 'success' && steps.bump.outputs.outcome == 'green' && steps.bump.outputs.attempt == '2'
+        if: ${{ !cancelled() && steps.commit.outcome == 'success' && steps.bump.outputs.outcome == 'green' && steps.bump.outputs.attempt == '2' }}
         continue-on-error: true
         shell: bash
         env:
@@ -389,7 +416,7 @@ jobs:
             blocked
 
       - name: Close fixed issues
-        if: steps.bump.outputs.outcome == 'green'
+        if: ${{ !cancelled() && steps.bump.outputs.outcome == 'green' && steps.commit.outcome == 'success' }}
         shell: bash
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}

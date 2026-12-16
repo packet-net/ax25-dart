@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for tool/auto_release.py."""
 
+import json
 import subprocess
 import sys
 import tempfile
@@ -138,6 +139,45 @@ class DryRunTest(unittest.TestCase):
             self.assertIn("release ax25 0.1.0 -> 0.2.0 (minor)", result.stdout)
             self.assertIn("modem_host constraint moved ^0.1.0 -> ^0.2.0 across a 0.x minor", result.stdout)
 
+    def test_untagged_current_version_does_not_bump_and_reports_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sim = SimulatedRepo(tmp)
+            git(sim.repo, "tag", "ax25-v0.1.0")
+            git(sim.repo, "push", "origin", "ax25-v0.1.0")
+            sim.write(
+                "packages/ax25/pubspec.yaml",
+                "name: ax25\nversion: 0.2.0\n\ndependencies:\n  ax25sdl: ^0.2.0\n  modem_host: ^0.1.0\n",
+            )
+            base, head = sim.commit("Human bump to 0.2.0 and automated upgrade.")
+            state = sim.path / "state"
+            dry = sim.script("--dry-run", "--base", base, "--head", head)
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertIn("fail ax25-v0.2.0: current pubspec version 0.2.0 has no tag", dry.stdout)
+            self.assertNotIn("release ax25", dry.stdout)
+            live = sim.script("--base", base, "--head", head, "--state-dir", str(state))
+            self.assertEqual(live.returncode, 1)
+            self.assertEqual(
+                json.loads((state / "release_failures.json").read_text()),
+                [
+                    {
+                        "tag": "ax25-v0.2.0",
+                        "message": (
+                            "current pubspec version 0.2.0 has no tag; "
+                            "tag that version or fix pubspec.yaml before releasing again"
+                        ),
+                    }
+                ],
+            )
+            self.assertEqual(
+                sim.read("packages/ax25/pubspec.yaml"),
+                "name: ax25\nversion: 0.2.0\n\ndependencies:\n  ax25sdl: ^0.2.0\n  modem_host: ^0.1.0\n",
+            )
+            self.assertEqual(git(sim.repo, "rev-parse", "HEAD").stdout.strip(), head)
+            self.assertEqual(
+                git(sim.repo, "tag").stdout.split(),
+                ["ax25-v0.1.0"],
+            )
+
 
 class ReleaseActionTest(unittest.TestCase):
     def test_patch_move_commits_bumps_tags_and_pushes(self):
@@ -170,6 +210,68 @@ class ReleaseActionTest(unittest.TestCase):
             self.assertEqual(remote_main, git(sim.repo, "rev-parse", "HEAD").stdout.strip())
             remote_tag = git(sim.remote, "rev-parse", "refs/tags/ax25-v0.1.1^{commit}").stdout.strip()
             self.assertEqual(remote_tag, remote_main)
+
+    def test_existing_remote_tag_fails_before_bumping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sim = SimulatedRepo(tmp)
+            git(sim.repo, "tag", "ax25-v0.2.0")
+            git(sim.repo, "push", "origin", "ax25-v0.2.0")
+            original = sim.read("packages/ax25/pubspec.yaml")
+            sim.write(
+                "packages/ax25/pubspec.yaml",
+                "name: ax25\nversion: 0.1.0\n\ndependencies:\n  ax25sdl: ^0.2.0\n  modem_host: ^0.1.0\n",
+            )
+            base, head = sim.commit("Automated dependency upgrade.")
+            state = sim.path / "state"
+            result = sim.script("--base", base, "--head", head, "--state-dir", str(state))
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("tag ax25-v0.2.0 already exists on origin", result.stderr)
+            failures = json.loads((state / "release_failures.json").read_text())
+            self.assertEqual(failures[0]["tag"], "ax25-v0.2.0")
+            self.assertIn("already exists on origin", failures[0]["message"])
+            self.assertEqual(sim.read("packages/ax25/pubspec.yaml"), "name: ax25\nversion: 0.1.0\n\ndependencies:\n  ax25sdl: ^0.2.0\n  modem_host: ^0.1.0\n")
+            self.assertNotEqual(sim.read("packages/ax25/pubspec.yaml"), original)
+            self.assertEqual(git(sim.repo, "rev-parse", "HEAD").stdout.strip(), head)
+
+    def test_non_fast_forward_push_rebases_and_retries_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sim = SimulatedRepo(tmp)
+            sim.write(
+                "packages/ax25/pubspec.yaml",
+                "name: ax25\nversion: 0.1.0\n\ndependencies:\n  ax25sdl: ^0.2.0\n  modem_host: ^0.1.0\n",
+            )
+            base, head = sim.commit("Automated dependency upgrade.")
+            git(sim.repo, "push", "origin", "HEAD:main")
+            other = sim.path / "other"
+            run(sim.path, "git", "clone", str(sim.remote), str(other))
+            git(other, "config", "user.name", "Other Bot")
+            git(other, "config", "user.email", "other@example.com")
+            (other / "OTHER.txt").write_text("other change\n")
+            git(other, "add", "OTHER.txt")
+            git(other, "commit", "-m", "Concurrent change on main.")
+            git(other, "push", "origin", "main")
+            state = sim.path / "state"
+            result = sim.script("--base", base, "--head", head, "--state-dir", str(state))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("released ax25 0.2.0 as ax25-v0.2.0", result.stdout)
+            self.assertEqual(json.loads((state / "released_tags.json").read_text()), ["ax25-v0.2.0"])
+            self.equal = None
+            self.assertEqual(
+                git(sim.remote, "show", "main:OTHER.txt").stdout,
+                "other change\n",
+            )
+            self.assertEqual(
+                git(sim.remote, "show", "main:packages/ax25/pubspec.yaml").stdout.splitlines()[1],
+                "version: 0.2.0",
+            )
+            self.assertEqual(
+                git(sim.remote, "log", "-1", "--pretty=%s", "main").stdout.strip(),
+                "Release ax25 0.2.0.",
+            )
+            remote_main = git(sim.remote, "rev-parse", "refs/heads/main").stdout.strip()
+            remote_tag = git(sim.remote, "rev-parse", "refs/tags/ax25-v0.2.0^{commit}").stdout.strip()
+            self.assertEqual(remote_tag, remote_main)
+            self.assertEqual(git(sim.repo, "rev-parse", "HEAD").stdout.strip(), remote_main)
 
 
 if __name__ == "__main__":
