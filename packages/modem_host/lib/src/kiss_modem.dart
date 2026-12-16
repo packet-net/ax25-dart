@@ -186,7 +186,6 @@ final class KissModem implements PacketModem {
         located: true,
         format: configuration.format,
         rateBitsPerSecond: configuration.rateBitsPerSecond,
-        recommendedRateBitsPerSecond: configuration.rateBitsPerSecond,
         datagramRoom: configuration.datagramRoom,
         knowledge: LinkKnowledge.configured,
         age: Duration.zero,

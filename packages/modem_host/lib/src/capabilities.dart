@@ -4,7 +4,7 @@ library;
 /// What a modem can do, so a host can tell an adaptive modem from a plain
 /// one.
 ///
-/// This is the Dart form of `Packet.ModemHost.ModemCapabilities` 0.1.0. Its
+/// This is the Dart form of `Packet.ModemHost.ModemCapabilities` 0.1.1. Its
 /// meanings, and what a host may rely on when a field is false, are in
 /// packet-net/modem-host `docs/contract.md`. Every field is false unless the
 /// modem sets it, so a modem built before a field is added still compiles. A
@@ -114,6 +114,38 @@ final class ModemCapabilities {
   /// receiving bracket, no reply waits, approximate transmitted times, no
   /// modem-originated events.
   static const ModemCapabilities plainModem = ModemCapabilities();
+
+  /// Returns a copy with the named fields replaced.
+  ModemCapabilities copyWith({
+    bool? adaptive,
+    bool? exactTransmitted,
+    bool? cancel,
+    bool? channelBusy,
+    bool? receivingBracket,
+    bool? replyWait,
+    bool? pathReport,
+    bool? burstNotDecoded,
+    bool? congestion,
+    bool? occupancy,
+    bool? expeditedFirstSlot,
+    bool? senderAddress,
+    bool? quality,
+  }) =>
+      ModemCapabilities(
+        adaptive: adaptive ?? this.adaptive,
+        exactTransmitted: exactTransmitted ?? this.exactTransmitted,
+        cancel: cancel ?? this.cancel,
+        channelBusy: channelBusy ?? this.channelBusy,
+        receivingBracket: receivingBracket ?? this.receivingBracket,
+        replyWait: replyWait ?? this.replyWait,
+        pathReport: pathReport ?? this.pathReport,
+        burstNotDecoded: burstNotDecoded ?? this.burstNotDecoded,
+        congestion: congestion ?? this.congestion,
+        occupancy: occupancy ?? this.occupancy,
+        expeditedFirstSlot: expeditedFirstSlot ?? this.expeditedFirstSlot,
+        senderAddress: senderAddress ?? this.senderAddress,
+        quality: quality ?? this.quality,
+      );
 
   @override
   bool operator ==(Object other) =>

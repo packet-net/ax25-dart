@@ -1,6 +1,6 @@
 ## 0.1.0
 
-- Initial release: the Dart form of `Packet.ModemHost` 0.1.0, with the
+- Initial release: the Dart form of `Packet.ModemHost` 0.1.1, with the
   `PacketModem` interface (`now`, `setIdentity`, `send`, `cancelTag`,
   `cancelAddress`, `snapshot` and `close`), `ModemCapabilities` with all 13
   C# fields, the event value types in one ordered stream, `LinkProtocol`, the

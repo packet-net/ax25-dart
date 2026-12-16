@@ -458,7 +458,7 @@ void main() {
         expect(linkState.located, isTrue);
         expect(linkState.format, 4);
         expect(linkState.rateBitsPerSecond, 9600);
-        expect(linkState.recommendedRateBitsPerSecond, 9600);
+        expect(linkState.recommendedRateBitsPerSecond, isNull);
         expect(linkState.datagramRoom, 300);
         expect(linkState.knowledge, LinkKnowledge.configured);
         expect(linkState.age, Duration.zero);
@@ -735,6 +735,34 @@ void main() {
       expect(raised.whereType<TransmittedEvent>(), isEmpty);
       expect(events.done, isTrue);
     });
+
+    test('close while an ACKMODE write is in flight drops the datagram once with linkClosed', () async {
+      final clock = FakeClock();
+      final link = FakeByteLink()..holdWrites = true;
+      final modem = KissModem(
+        link: link,
+        configuration: const KissConfiguration(ackMode: true),
+        clock: clock,
+      );
+      final events = EventCollector(modem.events);
+      addTearDown(events.dispose);
+      modem.setIdentity('M0LTE-1');
+
+      modem.send(<int>[1], to: bob, from: alice, protocol: 0, tag: 11);
+      await events.take();
+      await pumpEventQueue();
+      expect(link.heldWriteCount, 1);
+
+      await modem.close();
+      await pumpEventQueue();
+      final raised = await events.take();
+      final drops = raised.whereType<DroppedEvent>().toList();
+      expect(drops, hasLength(1));
+      expect(drops.single.tag, 11);
+      expect(drops.single.reason, DropReason.linkClosed);
+      expect(raised.whereType<TransmittedEvent>(), isEmpty);
+      expect(events.done, isTrue);
+    });
   });
 
   group('KissModem contract details', () {
@@ -758,7 +786,7 @@ void main() {
       expect(modem.now, const Duration(seconds: 3));
     });
 
-    test('key-only and full addresses share one configured link state per key', () async {
+    test('a key-only address reaches the station first sent to by its full address', () async {
       final clock = FakeClock();
       final link = FakeByteLink()..holdWrites = true;
       final modem = KissModem(link: link, clock: clock);
@@ -766,22 +794,23 @@ void main() {
       final events = EventCollector(modem.events);
       addTearDown(events.dispose);
 
-      final bobKeyOnly = LinkAddress.fromKey(bob.key);
       expect(modem.send(<int>[1], to: bob, from: alice, protocol: 0, tag: 1), isA<SendAccepted>());
-      expect(modem.send(<int>[2], to: bobKeyOnly, from: alice, protocol: 0, tag: 2), isA<SendAccepted>());
-      expect(modem.send(<int>[3], to: bob, from: alice, protocol: 0, tag: 3), isA<SendAccepted>());
+      expect(
+        modem.send(<int>[2], to: LinkAddress.fromKey(bob.key), from: alice, protocol: 0, tag: 2),
+        isA<SendAccepted>(),
+      );
       var raised = await events.take();
       expect(raised.whereType<LinkStateEvent>().single.address, bob);
       expect(modem.snapshot().single.address, bob);
 
       await pumpEventQueue();
-      for (var i = 0; i < 3; i++) {
+      for (var i = 0; i < 2; i++) {
         link.releaseNextWrite();
         await pumpEventQueue();
       }
       raised = await events.take();
       final transmitted = raised.whereType<TransmittedEvent>().toList();
-      expect(transmitted.map((event) => event.address), everyElement(bob));
+      expect(transmitted.map((event) => event.address), <LinkAddress>[bob, bob]);
     });
 
     test('after close a pending ACKMODE datagram gets no second outcome and late events are dropped', () async {

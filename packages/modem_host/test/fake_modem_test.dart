@@ -860,6 +860,11 @@ void main() {
     expect(const ModemCapabilities(), plain);
     expect(const ModemCapabilities(), isNot(partial));
     expect(adaptive, isNot(plain));
+    final copied = plain.copyWith(exactTransmitted: true, senderAddress: true);
+    expect(copied, const ModemCapabilities(exactTransmitted: true, senderAddress: true));
+    expect(plain.exactTransmitted, isFalse);
+    expect(adaptive.copyWith(cancel: false), isNot(adaptive));
+    expect(ModemCapabilities.adaptiveModem.cancel, isTrue);
     expect(plain.adaptive, isFalse);
     expect(plain.exactTransmitted, isFalse);
     expect(plain.cancel, isFalse);
@@ -876,7 +881,7 @@ void main() {
   });
 
   group('Contract details', () {
-    test('DropReason and LinkProtocol match Packet.ModemHost 0.1.0', () {
+    test('DropReason and LinkProtocol match Packet.ModemHost 0.1.1', () {
       expect(DropReason.values.map((reason) => reason.name), <String>[
         'cancelled',
         'expired',
@@ -888,6 +893,27 @@ void main() {
       expect(LinkProtocol.arp, 0xCD);
       expect(LinkProtocol.netRom, 0xCF);
       expect(LinkProtocol.noLayer3, 0xF0);
+    });
+
+    test('a key-only address reaches the station first sent to by its full address', () async {
+      final clock = FakeClock();
+      final modem = FakeModem(clock: clock, airtime: const Duration(milliseconds: 10));
+      modem.setIdentity('M0LTE-1');
+      final events = EventCollector(modem.events);
+      addTearDown(events.dispose);
+
+      expect(modem.send(<int>[1], to: bob, from: alice, protocol: 0, tag: 1), isA<SendAccepted>());
+      expect(
+        modem.send(<int>[2], to: LinkAddress.fromKey(bob.key), from: alice, protocol: 0, tag: 2),
+        isA<SendAccepted>(),
+      );
+      var raised = await events.take();
+      expect(raised.whereType<LinkStateEvent>().single.address, bob);
+      expect(modem.snapshot().single.address, bob);
+      clock.advance(const Duration(milliseconds: 30));
+      raised = await events.take();
+      final transmitted = raised.whereType<TransmittedEvent>().toList();
+      expect(transmitted.map((event) => event.address), <LinkAddress>[bob, bob]);
     });
 
     test('now reads the injected clock and can be read from a handler', () async {
@@ -936,13 +962,18 @@ void main() {
 
       first.send(<int>[1, 2, 3], to: bob, from: alice, protocol: LinkProtocol.ax25Frame, tag: 1);
       await pumpEventQueue();
+      final opened = await secondEvents.take();
       clock.advance(const Duration(milliseconds: 10));
-      final receivedEvents = (await secondEvents.take()).whereType<ReceivedEvent>().single;
+      final completed = await secondEvents.take();
+      final all = <ModemEvent>[...opened, ...completed];
+      expect(all.whereType<ReceivingEvent>(), isEmpty);
+      expect(all.whereType<BurstFinishedEvent>(), isEmpty);
+      final receivedEvents = all.whereType<ReceivedEvent>().single;
       expect(receivedEvents.from, isNull);
       expect(receivedEvents.forAddress, isNull);
       expect(receivedEvents.addressing, Addressing.unknown);
       expect(receivedEvents.qualityDb, isNull);
-      expect((await secondEvents.take()), isEmpty);
+      expect(await secondEvents.take(), isEmpty);
     });
 
     test('a modem without replyWait capability reports zero transmitted waits and null link waits', () async {
@@ -1040,6 +1071,8 @@ void main() {
       final raised = await events.take();
       final link = raised.whereType<LinkStateEvent>().single;
       expect(link.knowledge, LinkKnowledge.configured);
+      expect(link.rateBitsPerSecond, modem.defaultRateBitsPerSecond);
+      expect(link.recommendedRateBitsPerSecond, isNull);
       expect(link.burstRoom, modem.defaultDatagramRoom);
       expect(link.replyWaitTypical, isNull);
       expect(link.replyWaitUpper, isNull);
@@ -1047,10 +1080,65 @@ void main() {
       final snapshot = modem.snapshot().single;
       expect(snapshot.address, link.address);
       expect(snapshot.knowledge, link.knowledge);
+      expect(snapshot.recommendedRateBitsPerSecond, isNull);
       expect(snapshot.age, Duration.zero);
       expect(snapshot.burstRoom, link.burstRoom);
       expect(snapshot.replyWaitTypical, link.replyWaitTypical);
       expect(snapshot.replyWaitUpper, link.replyWaitUpper);
+    });
+
+    test('a plain fake keeps one configured link state and refuses changes after a send', () async {
+      final clock = FakeClock();
+      final modem = FakeModem(
+        clock: clock,
+        airtime: const Duration(milliseconds: 10),
+        capabilities: ModemCapabilities.plainModem,
+      );
+      modem.configureLink(
+        bob,
+        format: 2,
+        rateBitsPerSecond: 4800,
+        datagramRoom: 100,
+        knowledge: LinkKnowledge.ownEstimate,
+      );
+      modem.setIdentity('M0LTE-1');
+      final events = EventCollector(modem.events);
+      addTearDown(events.dispose);
+
+      modem.send(<int>[1, 2, 3], to: bob, from: alice, protocol: 0, tag: 1);
+      final raised = await events.take();
+      final link = raised.whereType<LinkStateEvent>().single;
+      expect(link.knowledge, LinkKnowledge.configured);
+      expect(link.format, 2);
+      expect(link.rateBitsPerSecond, 4800);
+      expect(link.recommendedRateBitsPerSecond, isNull);
+      expect(link.datagramRoom, 100);
+      expect(link.burstRoom, 100);
+      expect(modem.snapshot().single, link);
+
+      modem.send(<int>[4], to: LinkAddress.fromKey(bob.key), from: alice, protocol: 0, tag: 2);
+      expect(await events.take(), isEmpty);
+      clock.advance(const Duration(milliseconds: 30));
+      final remaining = await events.take();
+      expect(remaining.whereType<TransmittedEvent>().map((event) => event.tag), <int>[1, 2]);
+      expect(remaining.whereType<LinkStateEvent>(), isEmpty);
+
+      expect(
+        () => modem.configureLink(bob, format: 0, rateBitsPerSecond: 1200, datagramRoom: 50),
+        throwsStateError,
+      );
+      expect(
+        () => modem.configureLink(LinkAddress.fromKey(bob.key), format: 3, rateBitsPerSecond: 9600, datagramRoom: 20),
+        throwsStateError,
+      );
+      expect(() => modem.forgetLink(bob), throwsStateError);
+      expect(() => modem.forgetLink(LinkAddress.fromKey(bob.key)), throwsStateError);
+      expect(modem.snapshot().single, link);
+    });
+
+    test('a plain fake refuses forgetLink even before a send', () {
+      final modem = FakeModem(clock: FakeClock(), capabilities: ModemCapabilities.plainModem);
+      expect(() => modem.forgetLink(bob), throwsStateError);
     });
   });
 }

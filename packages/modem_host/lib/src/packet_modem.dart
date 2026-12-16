@@ -77,7 +77,7 @@ enum SendPriority { ordinary, expedited }
 /// the modem.
 ///
 /// The contract a modem keeps is in packet-net/modem-host `docs/contract.md`
-/// (C# `Packet.ModemHost` 0.1.0). The Dart form uses one ordered event stream
+/// (C# `Packet.ModemHost` 0.1.1). The Dart form uses one ordered event stream
 /// instead of separate events, a sealed [SendAnswer] instead of a
 /// `SendResult` enum, `int` tags, and [Duration] times on the modem clock.
 ///
@@ -166,10 +166,10 @@ abstract class PacketModem {
   /// and raises [DroppedEvent] with [DropReason.cancelled] for each; returns
   /// how many were removed.
   ///
-  /// [address] may be key-only and reaches the same queue as the full address
-  /// with its key. A datagram already in a burst cannot be recalled. A modem
-  /// with [ModemCapabilities.cancel] false returns 0, removes nothing and
-  /// raises nothing.
+  /// [address] may be key-only and reaches the same station as the full
+  /// address with its key. A datagram already in a burst cannot be recalled.
+  /// A modem with [ModemCapabilities.cancel] false returns 0, removes nothing
+  /// and raises nothing.
   int cancelAddress(LinkAddress address);
 
   /// What the modem knows of every link address the host has sent to, taken
@@ -184,10 +184,11 @@ abstract class PacketModem {
 
   /// Closes the modem.
   ///
-  /// Every accepted datagram still queued (and any in a burst not yet
+  /// Closing because the link went or because the host closes does the same:
+  /// every accepted datagram still queued (and any in a burst not yet
   /// finished) ends in one [DroppedEvent] with [DropReason.linkClosed], then
-  /// the event stream closes. After close the modem raises nothing more.
-  /// Completes when the event stream is closed. Idempotent. A [send] after
-  /// close throws [StateError].
+  /// the event stream closes and the modem raises nothing more. Completes
+  /// when the event stream is closed. Idempotent. A [send] after close throws
+  /// [StateError].
   Future<void> close();
 }

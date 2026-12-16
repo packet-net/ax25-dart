@@ -198,7 +198,9 @@ final class FakeModem implements PacketModem {
   ///
   /// [burstRoom] defaults to [datagramRoom] when omitted. Lowering
   /// [datagramRoom] drops queued datagrams for the address that no longer fit
-  /// with [DropReason.noLongerFits].
+  /// with [DropReason.noLongerFits]. A non-adaptive modem keeps one fixed
+  /// configured link state per address, so it throws [StateError] once the
+  /// address has been sent to.
   void configureLink(
     LinkAddress address, {
     required int format,
@@ -216,6 +218,9 @@ final class FakeModem implements PacketModem {
     }
     if (address.isEveryone) {
       throw ArgumentError.value(address, 'address', 'Everyone has no link state.');
+    }
+    if (_plainSentTo(address)) {
+      throw StateError('A non-adaptive modem keeps one configured link state per address.');
     }
     if (format < 0 || format > 255) {
       throw ArgumentError.value(format, 'format', 'A format is 0 to 255.');
@@ -251,7 +256,7 @@ final class FakeModem implements PacketModem {
     final next = _FakeLink(
       format: format,
       rateBitsPerSecond: rateBitsPerSecond,
-      recommendedRateBitsPerSecond: recommendedRateBitsPerSecond,
+      recommendedRateBitsPerSecond: capabilities.adaptive ? recommendedRateBitsPerSecond : null,
       datagramRoom: datagramRoom,
       knowledge: capabilities.adaptive ? knowledge : LinkKnowledge.configured,
       located: true,
@@ -276,17 +281,23 @@ final class FakeModem implements PacketModem {
     );
   }
 
+  bool _plainSentTo(LinkAddress address) => !capabilities.adaptive && _sentTo.any((sent) => sent.key == address.key);
+
   /// Marks [address] forgotten: not located, gone, with no format or rate.
   ///
   /// Datagrams already queued for the address are not dropped: a modem that
   /// has forgotten where an address lives still sends its traffic to everyone
-  /// marked for that address.
+  /// marked for that address. A non-adaptive modem cannot forget a configured
+  /// link and throws [StateError].
   void forgetLink(LinkAddress address) {
     if (_closed) {
       return;
     }
     if (address.isEveryone) {
       throw ArgumentError.value(address, 'address', 'Everyone has no link state.');
+    }
+    if (!capabilities.adaptive) {
+      throw StateError('A non-adaptive modem keeps one configured link state per address.');
     }
     final resolved = _registerAddress(address);
     final old = _links[resolved];
@@ -347,7 +358,7 @@ final class FakeModem implements PacketModem {
     final created = _FakeLink(
       format: defaultFormat,
       rateBitsPerSecond: defaultRateBitsPerSecond,
-      recommendedRateBitsPerSecond: defaultRateBitsPerSecond,
+      recommendedRateBitsPerSecond: capabilities.adaptive ? defaultRateBitsPerSecond : null,
       datagramRoom: defaultDatagramRoom,
       knowledge: capabilities.adaptive ? LinkKnowledge.ownEstimate : LinkKnowledge.configured,
       located: true,

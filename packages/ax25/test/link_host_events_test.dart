@@ -145,6 +145,8 @@ TransmittedEvent _transmitted(int tag, {Callsign? to}) => TransmittedEvent(
       rateBitsPerSecond: 1200,
       airtime: const Duration(milliseconds: 100),
       time: const Duration(milliseconds: 100),
+      replyWaitTypical: Duration.zero,
+      replyWaitUpper: Duration.zero,
     );
 
 Ax25Frame _decode(List<int> bytes) {
@@ -166,6 +168,8 @@ void _completeConnect(ManualModem modem, Ax25Link link, Callsign remote) {
       rateBitsPerSecond: 1200,
       airtime: const Duration(milliseconds: 100),
       time: const Duration(milliseconds: 100),
+      replyWaitTypical: Duration.zero,
+      replyWaitUpper: Duration.zero,
     ),
   );
 }
@@ -196,6 +200,8 @@ void main() {
           rateBitsPerSecond: 1200,
           airtime: const Duration(milliseconds: 100),
           time: const Duration(milliseconds: 100),
+          replyWaitTypical: Duration.zero,
+          replyWaitUpper: Duration.zero,
         ),
       );
       await settle();
@@ -322,6 +328,7 @@ void main() {
         rateBitsPerSecond: 70400,
         airtime: const Duration(milliseconds: 100),
         time: const Duration(milliseconds: 100),
+        replyWaitTypical: Duration.zero,
         replyWaitUpper: Duration.zero,
       ),
     );
@@ -367,6 +374,7 @@ void main() {
           rateBitsPerSecond: 70400,
           airtime: const Duration(milliseconds: 100),
           time: const Duration(milliseconds: 100),
+          replyWaitTypical: Duration.zero,
           replyWaitUpper: const Duration(seconds: 5),
         ),
       );
@@ -426,6 +434,7 @@ void main() {
           rateBitsPerSecond: 70400,
           airtime: const Duration(milliseconds: 100),
           time: const Duration(milliseconds: 100),
+          replyWaitTypical: Duration.zero,
           replyWaitUpper: const Duration(seconds: 5),
         ),
       );
@@ -538,6 +547,7 @@ void main() {
         rateBitsPerSecond: 70400,
         airtime: const Duration(milliseconds: 100),
         time: const Duration(milliseconds: 100),
+        replyWaitTypical: Duration.zero,
         replyWaitUpper: const Duration(seconds: 5),
       ),
     );
@@ -595,6 +605,8 @@ void main() {
         rateBitsPerSecond: 1200,
         airtime: const Duration(milliseconds: 100),
         time: const Duration(milliseconds: 100),
+        replyWaitTypical: Duration.zero,
+        replyWaitUpper: Duration.zero,
       ),
     );
     await settle();
@@ -637,6 +649,7 @@ void main() {
         rateBitsPerSecond: 70400,
         airtime: const Duration(milliseconds: 100),
         time: const Duration(milliseconds: 100),
+        replyWaitTypical: Duration.zero,
         replyWaitUpper: const Duration(seconds: 5),
       ),
     );
@@ -695,6 +708,7 @@ void main() {
           rateBitsPerSecond: 1200,
           airtime: const Duration(milliseconds: 100),
           time: const Duration(milliseconds: 100),
+          replyWaitTypical: Duration.zero,
           replyWaitUpper: const Duration(seconds: 1),
         ),
       );
@@ -893,13 +907,16 @@ void main() {
       modem.emit(DroppedEvent(tag: tag, reason: DropReason.expired));
     }
     modem.emit(TransmittedEvent(
-        tag: rnrRecord.$1,
-        address: LinkAddress.fromAscii(bob.toString()),
-        burst: 1,
-        format: 0,
-        rateBitsPerSecond: 1200,
-        airtime: const Duration(milliseconds: 100),
-        time: const Duration(milliseconds: 100)));
+      tag: rnrRecord.$1,
+      address: LinkAddress.fromAscii(bob.toString()),
+      burst: 1,
+      format: 0,
+      rateBitsPerSecond: 1200,
+      airtime: const Duration(milliseconds: 100),
+      time: const Duration(milliseconds: 100),
+      replyWaitTypical: Duration.zero,
+      replyWaitUpper: Duration.zero,
+    ));
     await settle();
     link.flowOn();
     await settle();
@@ -1559,6 +1576,7 @@ void main() {
         rateBitsPerSecond: 12500,
         airtime: const Duration(milliseconds: 100),
         time: const Duration(milliseconds: 100),
+        replyWaitTypical: Duration.zero,
         replyWaitUpper: const Duration(seconds: 5),
       ),
     );

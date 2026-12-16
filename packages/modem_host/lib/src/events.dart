@@ -108,6 +108,12 @@ final class ReceivingEvent extends ModemEvent {
   final Duration expectedEnd;
 
   @override
+  bool operator ==(Object other) => other is ReceivingEvent && from == other.from && expectedEnd == other.expectedEnd;
+
+  @override
+  int get hashCode => Object.hash(from, expectedEnd);
+
+  @override
   String toString() => 'ReceivingEvent(from: $from, expectedEnd: $expectedEnd)';
 }
 
@@ -131,6 +137,12 @@ final class BurstFinishedEvent extends ModemEvent {
   final bool decoded;
 
   @override
+  bool operator ==(Object other) => other is BurstFinishedEvent && from == other.from && decoded == other.decoded;
+
+  @override
+  int get hashCode => Object.hash(from, decoded);
+
+  @override
   String toString() => 'BurstFinishedEvent(from: $from, decoded: $decoded)';
 }
 
@@ -148,8 +160,8 @@ final class TransmittedEvent extends ModemEvent {
     required this.rateBitsPerSecond,
     required this.airtime,
     required this.time,
-    this.replyWaitTypical = Duration.zero,
-    this.replyWaitUpper = Duration.zero,
+    required this.replyWaitTypical,
+    required this.replyWaitUpper,
   });
 
   /// The host's tag on the datagram.
@@ -194,6 +206,23 @@ final class TransmittedEvent extends ModemEvent {
   final Duration replyWaitUpper;
 
   @override
+  bool operator ==(Object other) =>
+      other is TransmittedEvent &&
+      tag == other.tag &&
+      address == other.address &&
+      burst == other.burst &&
+      format == other.format &&
+      rateBitsPerSecond == other.rateBitsPerSecond &&
+      airtime == other.airtime &&
+      time == other.time &&
+      replyWaitTypical == other.replyWaitTypical &&
+      replyWaitUpper == other.replyWaitUpper;
+
+  @override
+  int get hashCode =>
+      Object.hash(tag, address, burst, format, rateBitsPerSecond, airtime, time, replyWaitTypical, replyWaitUpper);
+
+  @override
   String toString() => 'TransmittedEvent(tag: $tag, address: $address, burst: $burst, format: $format, '
       'rate: $rateBitsPerSecond, airtime: $airtime, time: $time, '
       'replyWaitTypical: $replyWaitTypical, replyWaitUpper: $replyWaitUpper)';
@@ -211,6 +240,12 @@ final class DroppedEvent extends ModemEvent {
 
   /// Why it will not go out.
   final DropReason reason;
+
+  @override
+  bool operator ==(Object other) => other is DroppedEvent && tag == other.tag && reason == other.reason;
+
+  @override
+  int get hashCode => Object.hash(tag, reason);
 
   @override
   String toString() => 'DroppedEvent(tag: $tag, reason: $reason)';
@@ -258,6 +293,19 @@ final class ReceivedEvent extends ModemEvent {
   final double? qualityDb;
 
   @override
+  bool operator ==(Object other) =>
+      other is ReceivedEvent &&
+      _bytesEqual(datagram, other.datagram) &&
+      from == other.from &&
+      protocol == other.protocol &&
+      addressing == other.addressing &&
+      forAddress == other.forAddress &&
+      qualityDb == other.qualityDb;
+
+  @override
+  int get hashCode => Object.hash(Object.hashAll(datagram), from, protocol, addressing, forAddress, qualityDb);
+
+  @override
   String toString() => 'ReceivedEvent(bytes: ${datagram.length}, from: $from, protocol: $protocol, '
       'addressing: $addressing, forAddress: $forAddress, qualityDb: $qualityDb)';
 }
@@ -277,6 +325,16 @@ final class PathReportEvent extends ModemEvent {
   final bool failed;
 
   @override
+  bool operator ==(Object other) =>
+      other is PathReportEvent &&
+      address == other.address &&
+      recommendedFormat == other.recommendedFormat &&
+      failed == other.failed;
+
+  @override
+  int get hashCode => Object.hash(address, recommendedFormat, failed);
+
+  @override
   String toString() => 'PathReportEvent(address: $address, recommendedFormat: $recommendedFormat, failed: $failed)';
 }
 
@@ -291,6 +349,13 @@ final class BurstNotDecodedEvent extends ModemEvent {
 
   /// The tags of the datagrams in that burst.
   final List<int> tags;
+
+  @override
+  bool operator ==(Object other) =>
+      other is BurstNotDecodedEvent && address == other.address && _bytesEqual(tags, other.tags);
+
+  @override
+  int get hashCode => Object.hash(address, Object.hashAll(tags));
 
   @override
   String toString() => 'BurstNotDecodedEvent(address: $address, tags: $tags)';
@@ -336,7 +401,8 @@ final class LinkStateEvent extends ModemEvent {
   /// The rate, bits per second, of the format the modem has recommended to
   /// the modem the address lives at (what it has told them the path from them
   /// supports), or null when it has recommended nothing yet, and for an
-  /// address not located: the rate in the other direction.
+  /// address not located: the rate in the other direction. A plain modem
+  /// always gives null.
   final double? recommendedRateBitsPerSecond;
 
   /// The largest datagram, in bytes, one burst to it now carries.
@@ -388,6 +454,27 @@ final class LinkStateEvent extends ModemEvent {
   final Duration? replyWaitUpper;
 
   @override
+  bool operator ==(Object other) =>
+      other is LinkStateEvent &&
+      address == other.address &&
+      located == other.located &&
+      format == other.format &&
+      rateBitsPerSecond == other.rateBitsPerSecond &&
+      recommendedRateBitsPerSecond == other.recommendedRateBitsPerSecond &&
+      datagramRoom == other.datagramRoom &&
+      knowledge == other.knowledge &&
+      age == other.age &&
+      gone == other.gone &&
+      burstRoom == other.burstRoom &&
+      pathState == other.pathState &&
+      replyWaitTypical == other.replyWaitTypical &&
+      replyWaitUpper == other.replyWaitUpper;
+
+  @override
+  int get hashCode => Object.hash(address, located, format, rateBitsPerSecond, recommendedRateBitsPerSecond,
+      datagramRoom, knowledge, age, gone, burstRoom, pathState, replyWaitTypical, replyWaitUpper);
+
+  @override
   String toString() => 'LinkStateEvent(address: $address, located: $located, format: $format, '
       'rate: $rateBitsPerSecond, recommendedRate: $recommendedRateBitsPerSecond, '
       'datagramRoom: $datagramRoom, knowledge: $knowledge, age: $age, gone: $gone, '
@@ -401,6 +488,12 @@ final class ChannelBusyEvent extends ModemEvent {
 
   /// True when busy, false when clear.
   final bool busy;
+
+  @override
+  bool operator ==(Object other) => other is ChannelBusyEvent && busy == other.busy;
+
+  @override
+  int get hashCode => busy.hashCode;
 
   @override
   String toString() => 'ChannelBusyEvent(busy: $busy)';
@@ -430,6 +523,17 @@ final class ChannelOccupancyShare {
   final double unreadable;
 
   @override
+  bool operator ==(Object other) =>
+      other is ChannelOccupancyShare &&
+      busy == other.busy &&
+      own == other.own &&
+      othersRead == other.othersRead &&
+      unreadable == other.unreadable;
+
+  @override
+  int get hashCode => Object.hash(busy, own, othersRead, unreadable);
+
+  @override
   String toString() =>
       'ChannelOccupancyShare(busy: $busy, own: $own, othersRead: $othersRead, unreadable: $unreadable)';
 }
@@ -449,6 +553,16 @@ final class ChannelOccupancyEvent extends ModemEvent {
   final ChannelOccupancyShare lastTenMinutes;
 
   @override
+  bool operator ==(Object other) =>
+      other is ChannelOccupancyEvent &&
+      time == other.time &&
+      lastMinute == other.lastMinute &&
+      lastTenMinutes == other.lastTenMinutes;
+
+  @override
+  int get hashCode => Object.hash(time, lastMinute, lastTenMinutes);
+
+  @override
   String toString() => 'ChannelOccupancyEvent(time: $time, lastMinute: $lastMinute, lastTenMinutes: $lastTenMinutes)';
 }
 
@@ -464,5 +578,26 @@ final class CongestionEvent extends ModemEvent {
   final bool writable;
 
   @override
+  bool operator ==(Object other) => other is CongestionEvent && address == other.address && writable == other.writable;
+
+  @override
+  int get hashCode => Object.hash(address, writable);
+
+  @override
   String toString() => 'CongestionEvent(address: $address, writable: $writable)';
+}
+
+bool _bytesEqual(List<int> a, List<int> b) {
+  if (identical(a, b)) {
+    return true;
+  }
+  if (a.length != b.length) {
+    return false;
+  }
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) {
+      return false;
+    }
+  }
+  return true;
 }

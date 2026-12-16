@@ -62,6 +62,7 @@ TransmittedEvent transmitted({Duration replyWaitUpper = Duration.zero, double ra
       rateBitsPerSecond: rate,
       airtime: const Duration(milliseconds: 100),
       time: const Duration(milliseconds: 100),
+      replyWaitTypical: Duration.zero,
       replyWaitUpper: replyWaitUpper,
     );
 
