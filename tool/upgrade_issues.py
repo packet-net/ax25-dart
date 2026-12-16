@@ -278,6 +278,7 @@ def make_failed_body(state, run_url):
 
 def make_unexpected_body(state, run_url, bump_outcome, commit_outcome):
     candidates = [
+        state / "release.log",
         state / "commit.log",
         state / "attempt2.log",
         state / "attempt1.log",

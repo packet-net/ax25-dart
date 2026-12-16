@@ -41,6 +41,17 @@ class CompileErrorTest(unittest.TestCase):
 
 
 class IssueFlowTest(unittest.TestCase):
+    def test_unexpected_failure_prefers_release_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            (state / "commit.log").write_text("commit ok\n")
+            (state / "release.log").write_text("auto_release: tag ax25-v0.2.0 already exists\n")
+            body = upgrade_issues.make_unexpected_body(
+                state, "https://example/run", "green", "success"
+            )
+        self.assertIn("tag ax25-v0.2.0 already exists", body)
+        self.assertNotIn("commit ok", body)
+
     def test_list_open_issues_paginates(self):
         first = [{"number": n, "title": f"issue {n}"} for n in range(1, 101)]
         second = [{"number": 101, "title": "issue 101"}]
