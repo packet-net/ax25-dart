@@ -3,3 +3,5 @@ build/
 pubspec_overrides.yaml
 *.iml
 .idea/
+__pycache__/
+*.pyc
