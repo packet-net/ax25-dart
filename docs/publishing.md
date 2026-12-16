@@ -4,72 +4,7 @@ The first version of each package (0.1.0) is published by hand from a workstatio
 
 ## First publish
 
-### 1. ax25sdl
-
-From `packet-net/ax25sdl`, at the commit on main after packet-net/ax25sdl#180 merged:
-
-```sh
-git clone https://github.com/packet-net/ax25sdl.git
-cd ax25sdl
-git checkout main  # the commit on main after packet-net/ax25sdl#180 merged
-cd spec/dart
-dart pub get
-dart pub publish --dry-run
-dart pub publish
-```
-
-Then open the package's Admin page on pub.dev, use "Transfer to publisher" -> `m0lte.uk`, then enable automated publishing (below).
-
-### 2. ax25-dart
-
-From `packet-net/ax25-dart`, at the commit on main after packet-net/ax25-dart#19 merged:
-
-```sh
-git clone https://github.com/packet-net/ax25-dart.git
-cd ax25-dart
-git checkout main  # the commit on main after packet-net/ax25-dart#19 merged
-```
-
-`ax25sdl` 0.1.0 is now on pub.dev, so drop the workspace override in this checkout and commit the removal and updated lockfile in this throwaway clone so pub's dirty-tree check stays clean. Then publish `modem_host`:
-
-```sh
-sed -i '/^dependency_overrides:/,$d' pubspec.yaml
-dart pub get
-git add pubspec.yaml pubspec.lock
-git commit -m "Drop temporary ax25sdl override for first publish"
-cd packages/modem_host
-dart pub publish --dry-run
-dart pub publish
-```
-
-Then open the package's Admin page on pub.dev, use "Transfer to publisher" -> `m0lte.uk`, then enable automated publishing (below).
-
-Publish `ax25` (it needs `modem_host` and `ax25sdl` 0.1.0, both now on pub.dev):
-
-```sh
-cd ../ax25
-dart pub publish --dry-run
-dart pub publish
-```
-
-Then open the package's Admin page on pub.dev, use "Transfer to publisher" -> `m0lte.uk`, then enable automated publishing (below).
-
-`modem_host` 0.1.0 is now on pub.dev, so remove the local override for `ax25_ble`, resolve, and commit that removal and the updated lockfile in this checkout too, then publish:
-
-```sh
-cd ../..
-git rm packages/ax25_ble/pubspec_overrides.yaml
-cd packages/ax25_ble
-flutter pub get
-git add pubspec.lock
-git commit -m "Drop temporary modem_host override for first publish"
-flutter pub publish --dry-run
-flutter pub publish
-```
-
-Then open the package's Admin page on pub.dev, use "Transfer to publisher" -> `m0lte.uk`, then enable automated publishing (below).
-
-These removals are local to the publish checkout. After the first publishes, land a follow-up commit on `main` that drops the overrides permanently: delete the root `dependency_overrides` block from `pubspec.yaml`, delete `packages/ax25_ble/pubspec_overrides.yaml`, and remove the `!packages/ax25_ble/pubspec_overrides.yaml` exception from `.gitignore`.
+Done on 2026-12-16: all four packages were published at 0.1.0 by hand, then transferred to the verified publisher `m0lte.uk`. New packages in either repository need the same once: publish the first version by hand with `dart pub publish` (or `flutter pub publish`), transfer it to `m0lte.uk` on its Admin page, then enable automated publishing as below.
 
 ## Enable automated publishing
 

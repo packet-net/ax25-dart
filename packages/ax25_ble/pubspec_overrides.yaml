@@ -1,5 +1,0 @@
-# Local development and CI before modem_host 0.1.0 is on pub.dev.
-# Delete this file once modem_host is published; see docs/publishing.md.
-dependency_overrides:
-  modem_host:
-    path: ../modem_host
