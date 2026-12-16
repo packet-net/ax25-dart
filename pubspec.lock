@@ -34,13 +34,12 @@ packages:
     source: hosted
     version: "2.13.1"
   ax25sdl:
-    dependency: "direct overridden"
+    dependency: transitive
     description:
-      path: "spec/dart"
-      ref: "8453fcad5f174ea2e53b71e788c70b87a216181a"
-      resolved-ref: "8453fcad5f174ea2e53b71e788c70b87a216181a"
-      url: "https://github.com/packet-net/ax25sdl.git"
-    source: git
+      name: ax25sdl
+      sha256: "5078d9b53daa4496178ae03c8ef4ba9ba8890e5306b3c443cffb907435e923ef"
+      url: "https://pub.dev"
+    source: hosted
     version: "0.1.0"
   boolean_selector:
     dependency: transitive

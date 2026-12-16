@@ -166,9 +166,10 @@ packages:
   modem_host:
     dependency: "direct main"
     description:
-      path: "../modem_host"
-      relative: true
-    source: path
+      name: modem_host
+      sha256: "5e7d410d51fc925dcd458986d572156545b5a8f3c2c51ac0eb7fd9c5f378ef14"
+      url: "https://pub.dev"
+    source: hosted
     version: "0.1.0"
   path:
     dependency: transitive
