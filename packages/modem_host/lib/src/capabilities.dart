@@ -78,8 +78,9 @@ final class ModemCapabilities {
   final bool occupancy;
 
   /// True when an expedited datagram can use the priority slot on air. False:
-  /// an expedited datagram only moves ahead of ordinary ones in the modem's
-  /// own queue; it is not given the priority slot on air.
+  /// it is not given the priority slot; the modem may move it ahead of
+  /// ordinary ones in its own queue, and a host may send everything as
+  /// ordinary.
   final bool expeditedFirstSlot;
 
   /// True when [ReceivedEvent] says who sent the datagram ([ReceivedEvent.from])

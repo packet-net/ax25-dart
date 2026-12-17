@@ -2,7 +2,7 @@
 
 The modem-neutral host interface between a packet host and a modem, as a Dart API, plus an in-memory fake modem for host tests.
 
-The contract is `Packet.ModemHost` 0.1.1 in packet-net/modem-host, documented in its [docs/contract.md](https://github.com/packet-net/modem-host/blob/main/docs/contract.md). This package is the Dart form of that contract and tracks version 0.1.1. The host interface replaces KISS; KISS sits behind it as a backwards-compatibility shim (`KissModem`) and is the only real backend for now; other modems implement the interface directly. It is pure Dart and works on the web. It knows nothing about AX.25.
+The contract is `Packet.ModemHost` 0.1.2 in packet-net/modem-host, documented in its [docs/contract.md](https://github.com/packet-net/modem-host/blob/main/docs/contract.md). This package is the Dart form of that contract and tracks version 0.1.2. The host interface replaces KISS; KISS sits behind it as a backwards-compatibility shim (`KissModem`) and is the only real backend for now; other modems implement the interface directly. It is pure Dart and works on the web. It knows nothing about AX.25.
 
 ## Layout
 
@@ -62,7 +62,7 @@ The `key` is the CRC-32 of the bytes exactly as in C# `LinkAddress`: polynomial 
 
 ## Capabilities
 
-`PacketModem.capabilities` is a `ModemCapabilities` statement matching `Packet.ModemHost.ModemCapabilities` 0.1.1. Every constructor field is optional and defaults to false, so adding a field later does not break a modem that constructs a capability statement without it. A host branches on the individual fields it needs, never on `adaptive` alone. What a host may rely on when a field is false is in the contract.
+`PacketModem.capabilities` is a `ModemCapabilities` statement matching `Packet.ModemHost.ModemCapabilities` 0.1.2. Every constructor field is optional and defaults to false, so adding a field later does not break a modem that constructs a capability statement without it. A host branches on the individual fields it needs, never on `adaptive` alone. What a host may rely on when a field is false is in the contract.
 
 | Field | Meaning |
 | --- | --- |
@@ -76,7 +76,7 @@ The `key` is the CRC-32 of the bytes exactly as in C# `LinkAddress`: polynomial 
 | `burstNotDecoded` | `BurstNotDecodedEvent` is raised. |
 | `congestion` | `CongestionEvent` is raised when a queue fills and when it drains. |
 | `occupancy` | `ChannelOccupancyEvent` is raised. |
-| `expeditedFirstSlot` | An expedited datagram can use the priority slot on air. False means expedited only moves ahead in the modem's own queue. |
+| `expeditedFirstSlot` | An expedited datagram can use the priority slot on air. False means the modem may move an expedited datagram ahead in its own queue, and a host may send everything as ordinary. |
 | `senderAddress` | `ReceivedEvent` says who sent it (`from`) and whom it was for (`forAddress`, when not for this station), with `addressing`. False means `from` and `forAddress` are null and `addressing` is `Addressing.unknown`. |
 | `quality` | `ReceivedEvent` carries a quality figure in `qualityDb`. False means it is null. |
 
@@ -97,6 +97,8 @@ The `key` is the CRC-32 of the bytes exactly as in C# `LinkAddress`: polynomial 
 
 - With `ackMode: true` the low 16 bits of the host tag are sent as the ACKMODE id and `TransmittedEvent` is raised when the matching echo arrives; `exactTransmitted` is true. A duplicate echo or an unknown id is ignored. Tags that share their low 16 bits while both are outstanding are not distinguished by the TNC, so their echoes complete the oldest first. If no echo arrives within `ackTimeout`, measured on the injected clock, the datagram ends in `DroppedEvent` with `DropReason.expired` and a later echo is ignored. Dire Wolf does not support ACKMODE: it treats command 0x0C as XKISS and does not transmit such frames, so leave `ackMode` off with Dire Wolf.
 - With `ackMode: false` (the default) the frame goes as a KISS data frame and `TransmittedEvent` is raised when the link write completes; `exactTransmitted` is false and the airtime is estimated from the datagram length and the configured rate.
+- ACKMODE is one choice for the whole modem, made in `KissConfiguration`, not per datagram.
+- The TNC's channel access parameters are the shim's own methods (`setTxDelay`, `setPersistence`, `setSlotTime`), not part of the host interface.
 - `setIdentity` validates and stores the callsign but does not put it on air; the TNC does its own identification or none. Without an identity `send` returns `SendNoIdentity`.
 - Capabilities: `adaptive`, `cancel`, `channelBusy`, `receivingBracket`, `replyWait`, `pathReport`, `burstNotDecoded`, `congestion`, `occupancy`, `expeditedFirstSlot`, `senderAddress` and `quality` are all false; `exactTransmitted` is true only with `ackMode`. The shim never raises `ReceivingEvent`, `BurstFinishedEvent`, `ChannelBusyEvent`, `PathReportEvent`, `BurstNotDecodedEvent`, `CongestionEvent` or `ChannelOccupancyEvent`.
 - Addresses, including key-only addresses, are accepted and ignored: the KISS frame carries the tag id (with ACKMODE) and the datagram only. Addresses with the same key are one station and events carry the first address the host gave. `LinkState` is one fixed answer from configuration, with knowledge `configured`, `rateBitsPerSecond` the configured rate, `recommendedRateBitsPerSecond` null (a plain modem recommends nothing) and `burstRoom` equal to `datagramRoom`; the shim reports it on the first send to an address and in `snapshot`, and both carry the same answer. `TransmittedEvent` carries zero reply waits.
@@ -130,7 +132,7 @@ The `key` is the CRC-32 of the bytes exactly as in C# `LinkAddress`: polynomial 
 - `close` drops active, queued and scheduled drops with `DropReason.linkClosed` and closes the event stream; sends after close throw `StateError`. After close the fake raises nothing more.
 - Expedited datagrams go ahead of ordinary ones in the fake's own queue only. The fake does not simulate channel access, reports, occupancy or overhearing.
 
-## Dart-idiom differences from C# Packet.ModemHost 0.1.1
+## Dart-idiom differences from C# Packet.ModemHost 0.1.2
 
 1. **Single event stream instead of separate C# events.** Dart exposes one ordered `Stream<ModemEvent>` of sealed subclasses. The order across event kinds is part of the contract, and a host can switch exhaustively on one subscription.
 2. **Sealed send answer instead of `SendResult` enum, and named cancel methods.** `SendAnswer` is a sealed hierarchy, and `SendTooLarge` carries the size and maximum room. Dart has no method overloads, so `cancelTag` and `cancelAddress` replace `Cancel(tag)` and `Cancel(address)`.
@@ -139,6 +141,7 @@ The `key` is the CRC-32 of the bytes exactly as in C# `LinkAddress`: polynomial 
 5. **An absent link address is null.** Dart has no default empty `LinkAddress`, so `LinkAddress.isEmpty` is not present and `ReceivingEvent.from` and `BurstFinishedEvent.from` are nullable where C# uses its default empty address. `LinkAddress.fromAscii` rejects code units above 0x7F rather than replacing them.
 6. **Interface and enum names follow Dart.** `PacketModem` is named after C# `IPacketModem`; `For` is `forAddress` because `for` is reserved. `ModemCapabilities` is a final class with a const constructor and fields defaulting false instead of a C# record with init properties.
 7. **Argument errors and post-close sends use Dart exceptions.** Invalid arguments throw `ArgumentError` and a send after close throws `StateError`, Dart's equivalents of the C# exceptions.
+8. **No separate lifetime interface.** C# 0.1.2 adds the optional `IModemLifetime` (`IsClosed`, and a `Closed` event raised once after the `LinkClosed` drops). In Dart the event stream closing is that signal: every modem has it, it comes after the `linkClosed` drops, and nothing follows it. `KissModem.isClosed` is the Dart form of `IsClosed`.
 
 ## Tests
 
