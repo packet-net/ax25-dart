@@ -252,10 +252,10 @@ packages:
     dependency: "direct main"
     description:
       name: universal_ble
-      sha256: "05d2472e9ef59b3780dd3194c0f92c0960c9bdc73a9e5fa31e77cf2eb5af5b62"
+      sha256: "24fdcb1b71f0bbbc39f9951b811011fcf797d15c9a3b68ae23b0138680bca6d5"
       url: "https://pub.dev"
     source: hosted
-    version: "3.5.5"
+    version: "3.5.6"
   vector_math:
     dependency: transitive
     description:
