@@ -3,6 +3,8 @@ name: dependency-upgrades
 on:
   schedule:
     - cron: '23 4 * * *'
+  repository_dispatch:  # from packet-net/deps, when a package used here is released
+    types: [upstream-released]
   workflow_dispatch:
 
 concurrency:
